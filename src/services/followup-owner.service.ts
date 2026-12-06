@@ -20,7 +20,7 @@ export async function offerFollowupText(db: DatabaseClient, tenantId: string): P
   const tenant = await db.from('tenants').select('business_name').eq('id', tenantId).maybeSingle();check(tenant.error, 'Tenant unavailable');
   const profile = await db.from('assistant_profiles').select('assistant_name').eq('tenant_id', tenantId).maybeSingle();check(profile.error, 'Assistant unavailable');
   const example = followupText(settings, l, { topic: renderText(settings, 'owner.followup_example_topic', l), assistantName: String(profile.data?.assistant_name ?? '').trim() || 'Leya',
-    businessName: String(tenant.data?.business_name ?? '').trim() || '—', name: null }) ?? '';
+    businessName: String(tenant.data?.business_name ?? '').trim() || '—', name: null }, TEMPLATE_DEFAULTS['client.followup']![l]!) ?? '';
   const proposal = await insertProposal(db, tenantId, { action: 'followup_text', status: 'pending', source: 'whatsapp' });
   return { proposal, text: renderText(settings, 'owner.followup_approve', l, { example, topic: '{topic}' }) };
 }

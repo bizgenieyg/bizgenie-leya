@@ -249,13 +249,21 @@ export interface AnswerDeps { taskAI?: AIProvider | null; embedder?: EmbeddingPr
  * otherwise the answer becomes owner facts (extraction, or the answer itself when nothing is extracted).
  */
 export async function answerOwnerQuestion(db: DatabaseClient, tenantId: string, question: OwnerQuestion, answer: string, via: 'whatsapp' | 'cabinet', deps: AnswerDeps = {}, now = new Date()):
-  Promise<{ status: 'postponed' | 'cabinet_only' | 'answered'; facts: string[]; rules?: string[] }> {
+  Promise<{ status: 'postponed' | 'cabinet_only' | 'answered' | 'failed'; facts: string[]; rules?: string[] }> {
   const settings = await loadOwnerSettings(db, tenantId), config = behavior(settings);
   if (isPostpone(answer)) {
     const count = question.postponed_count + 1;
     const status = count >= 2 ? 'cabinet_only' : 'open';
     check((await db.from('owner_questions').update({ status, postponed_count: count, next_at: new Date(dayStart(settings, now).getTime() + DAY).toISOString() }).eq('id', question.id)).error, 'Owner question update failed');
     return { status: status === 'open' ? 'postponed' : 'cabinet_only', facts: [] };
+  }
+  const taskAI = meterAI(db, tenantId, deps.taskAI === undefined ? createTaskAIProvider() : deps.taskAI, { purpose: 'owner_interview', billable_message: false });
+  // Z22: an answer to a sector question becomes up to SECTOR_ANSWER_MAX_RULES rules, saved at once. They could not be
+  // saved (no model, a failure) — the question stays open and nothing else is written: the owner is told to try later.
+  let rules: string[] = [];
+  if (question.source === 'sector_voice') {
+    try { if (!taskAI) throw new Error('no model'); rules = await saveSectorRules(db, tenantId, settings, taskAI, answer); }
+    catch { console.warn('sector_rules_failed', { tenantId }); return { status: 'failed', facts: [] }; }
   }
   const reservation = await reserveKnowledgeIndex(tenantId, config.knowledge_indexing_hourly_limit, config.knowledge_indexing_daily_limit, now);
   const title = `${via === 'whatsapp' ? 'Ответ владельца в WhatsApp' : 'Ответ владельца в кабинете'}, ${now.toISOString().slice(0, 10)}`;
@@ -264,7 +272,6 @@ export async function answerOwnerQuestion(db: DatabaseClient, tenantId: string, 
   check(source.error || !source.data, 'Knowledge source save failed');
   const sourceId = String(source.data!.id);
   let facts: string[] = [];
-  const taskAI = meterAI(db, tenantId, deps.taskAI === undefined ? createTaskAIProvider() : deps.taskAI, { purpose: 'owner_interview', billable_message: false });
   const embedder = deps.embedder === undefined ? createEmbeddingProvider() : deps.embedder;
   if (taskAI && reservation.allowed) {
     try {
@@ -275,11 +282,6 @@ export async function answerOwnerQuestion(db: DatabaseClient, tenantId: string, 
       await saveExtraction(db, tenantId, sourceId, extraction, { status: 'active', createdBy: 'owner', embedder, duplicateThreshold: config.fact_duplicate_threshold });
       facts = extraction.facts.map(f => f.text);
     } catch { console.warn('owner_interview_extraction_failed', { tenantId }); }
-  }
-  // Z22: an answer to a sector question becomes up to SECTOR_ANSWER_MAX_RULES rules, saved at once; facts in it went above.
-  let rules: string[] = [];
-  if (question.source === 'sector_voice' && taskAI) {
-    try { rules = await saveSectorRules(db, tenantId, settings, taskAI, answer); } catch { console.warn('sector_rules_failed', { tenantId }); }
   }
   if (question.source === 'sector_voice') {
     check((await db.from('owner_questions').update({ status: 'answered', answered_at: now.toISOString(), answer_source_id: sourceId }).eq('id', question.id)).error, 'Owner question update failed');
@@ -318,7 +320,8 @@ export async function handleInterviewReply(db: DatabaseClient, provider: WhatsAp
   const language = lang(settings);
   const reply = result.rules?.length ? renderText(settings, 'owner.sector_rules_saved', language, { rules: result.rules.join('; ').slice(0, 900) })
     : result.status === 'answered' && !result.facts.length ? renderText(settings, 'owner.interview_recorded', language, { facts: answer.trim().slice(0, 300) })
-    : result.status === 'answered' ? renderText(settings, 'owner.interview_recorded', language, { facts: result.facts.join('; ').slice(0, 900) }) : renderText(settings, 'owner.interview_postponed', language);
+    : result.status === 'answered' ? renderText(settings, 'owner.interview_recorded', language, { facts: result.facts.join('; ').slice(0, 900) })
+    : result.status === 'failed' ? renderText(settings, 'owner.interview_save_failed', language) : renderText(settings, 'owner.interview_postponed', language);
   const out = await enqueueMessage(db, tenantId, provider, { session, chatId: replyChat ?? from, text: reply }, { kind: 'owner_notice', dedupeKey: `interview-reply:${question.id}:${now.getTime()}` });
   // A correction may quote "Записала": it points at the same question.
   if (out.id && result.status === 'answered') check((await db.from('owner_questions').update({ owner_message_ids: [...question.owner_message_ids, out.id] }).eq('id', question.id)).error, 'Owner question update failed');

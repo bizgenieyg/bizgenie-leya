@@ -1051,6 +1051,20 @@ test('Z12: daily report at 09:00 local about yesterday — one line per client, 
   assert.equal(await runTenantDailyReport(g.db, g.tenant, 'session', g.provider, new Date('2026-10-28T08:05:00Z'), ai), 'skipped', 'once a day');
 });
 
+test('Z22 review: the sector map conflict check gets the owner\'s rules with the map', async () => {
+  const { runTenantDailyReport } = await import('./daily-report.service.js');
+  const g = await pgHarness();
+  await g.pg.query("insert into sector_maps(sector_key,names) values('nails','{\"ru\":\"Маникюр\"}')");
+  await g.pg.query("insert into assistant_instructions(kind,sector_key,version,content,status) values('sector','nails',1,'Карта.\n### Продажа\n### Поддержка\n### Общее','active')");
+  await g.pg.query("update tenants set sector_key='nails' where id=$1", [g.tenant]);
+  await g.pg.query("insert into owner_rules(tenant_id,number,text,source) values($1,1,'Город не спрашивай.','cabinet')", [g.tenant]);
+  await g.pg.query("insert into messages(conversation_id,tenant_id,from_me,body,msg_type,created_at) values($1,$2,false,'Сколько стоит?','text','2026-10-27T10:00:00Z')", [g.conversationId, g.tenant]);
+  let seen = '';
+  const ai = { async generateReply(input: { userMessage: string }) { seen = input.userMessage; return { text: JSON.stringify({ dialogs: [{ id: g.conversationId, summary: 'цена', outcome: 'info_only' }], findings: [] }) }; } };
+  assert.equal(await runTenantDailyReport(g.db, g.tenant, 'session', g.provider, new Date('2026-10-28T07:05:00Z'), ai), 'sent'); await settleAllOutboundQueues();
+  assert.match(seen, /КАРТА СФЕРЫ:\nКарта\.[\s\S]*ПРАВИЛА ВЛАДЕЛЬЦА:\n1\. Город не спрашивай\./);
+});
+
 test('Z12 review: a failed review is not sent as a report and is tried again; a crash frees the day after the lease; at most 3 attempts', async () => {
   const { runTenantDailyReport, DAILY_REPORT_LEASE_MS } = await import('./daily-report.service.js');
   const h = await pgHarness();

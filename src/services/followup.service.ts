@@ -16,7 +16,7 @@ import { DEFAULT_TIME_ZONE } from '../config/time-zones.js';
 const check = (error: unknown, message: string) => { if (error) throw new Error(message); };
 const STEP_MS = 5 * 60_000;
 
-export type Calendar = { zone: string; hoursStart: string; hoursEnd: string; fridayCutoff: string; blocked: Set<string>; daysOff: Array<{ start: string; end: string }> };
+export type Calendar = { zone: string; hoursStart: string; hoursEnd: string; fridayCutoff: string; blocked: Set<string>; daysOff: Array<{ start: string; end: string; annual?: boolean }> };
 const parts = (at: Date, zone: string) => Object.fromEntries(zonedDateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' }, zone)
   .formatToParts(at).map(p => [p.type, p.value])) as Record<string, string>;
 
@@ -26,7 +26,13 @@ export function allowedAt(at: Date, c: Calendar): boolean {
   if (time < c.hoursStart || time >= c.hoursEnd) return false;
   if (p.weekday === 'Sat' || (p.weekday === 'Fri' && time >= c.fridayCutoff)) return false;
   if (c.blocked.has(day)) return false;
-  return !c.daysOff.some(d => day >= d.start && day <= d.end);
+  const md = day.slice(5);
+  return !c.daysOff.some(d => {
+    if (!d.annual) return day >= d.start && day <= d.end;
+    // Every year: by month-day; a range over the new year (12-30 … 01-02) wraps.
+    const s = d.start.slice(5), e = d.end.slice(5);
+    return d.end.slice(0, 4) > d.start.slice(0, 4) || s > e ? md >= s || md <= e : md >= s && md <= e;
+  });
 }
 /** The first allowed moment not before last + delay and not before `from`; null when it is later than last + max delay. */
 export function followupSlot(lastMessageAt: Date, from: Date, delayHours: number, maxDelayHours: number, c: Calendar): Date | null {
@@ -41,10 +47,10 @@ export async function tenantCalendar(db: DatabaseClient, tenantId: string, setti
   const blocked = await db.from('system_config').select('value').eq('key', 'followup_blocked_dates').maybeSingle();check(blocked.error, 'System config unavailable');
   const raw = blocked.data?.value;
   const list = (Array.isArray(raw) ? raw : typeof raw === 'string' ? (() => { try { return JSON.parse(raw) as unknown; } catch { return []; } })() : []) as unknown;
-  const days = await db.from('schedule_exceptions').select('start_date,end_date').eq('tenant_id', tenantId).eq('kind', 'day_off');check(days.error, 'Schedule unavailable');
+  const days = await db.from('schedule_exceptions').select('start_date,end_date,recurs_annually').eq('tenant_id', tenantId).eq('kind', 'day_off');check(days.error, 'Schedule unavailable');
   return { zone: settings.time_zone ?? DEFAULT_TIME_ZONE, hoursStart: config.followup_hours_start, hoursEnd: config.followup_hours_end, fridayCutoff: config.followup_friday_cutoff,
     blocked: new Set((Array.isArray(list) ? list : []).filter((d): d is string => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d))),
-    daysOff: (days.data ?? []).map(d => ({ start: String(d.start_date), end: String(d.end_date) })) };
+    daysOff: (days.data ?? []).map(d => ({ start: String(d.start_date), end: String(d.end_date), annual: d.recurs_annually === true })) };
 }
 
 /** Touches only after the owner turned them on and approved the text. */
@@ -72,15 +78,17 @@ export async function planFollowups(db: DatabaseClient, tenantId: string, settin
   return planned;
 }
 
-async function lastMessage(db: DatabaseClient, tenantId: string, conversationId: string): Promise<{ from_me: boolean; created_at: string; outbound_message_id: string | null } | null> {
-  const r = await db.from('messages').select('from_me,created_at,outbound_message_id').eq('tenant_id', tenantId).eq('conversation_id', conversationId).order('created_at', { ascending: false }).limit(1);
+/** The dialog's last message; `ownOutboundId` — the touch's own record is not counted (the check right before the send). */
+async function lastMessage(db: DatabaseClient, tenantId: string, conversationId: string, ownOutboundId?: string): Promise<{ from_me: boolean; created_at: string; outbound_message_id: string | null } | null> {
+  const r = await db.from('messages').select('from_me,created_at,outbound_message_id').eq('tenant_id', tenantId).eq('conversation_id', conversationId).order('created_at', { ascending: false }).limit(2);
   check(r.error, 'Messages unavailable');
-  return (r.data?.[0] as { from_me: boolean; created_at: string; outbound_message_id: string | null } | undefined) ?? null;
+  const rows = (r.data ?? []) as Array<{ from_me: boolean; created_at: string; outbound_message_id: string | null }>;
+  return rows.find(m => !ownOutboundId || m.outbound_message_id !== ownOutboundId) ?? null;
 }
 
 type Planned = { id: string; tenant_id: string; conversation_id: string; client_id: string; topic: string; episode_last_message_at: string; scheduled_for: string };
 /** Why a planned touch must not go (null — it may go). Each «никогда» of the task is one line here. */
-export async function skipReason(db: DatabaseClient, f: Planned, settings: OwnerSettings, now: Date): Promise<string | null> {
+export async function skipReason(db: DatabaseClient, f: Planned, settings: OwnerSettings, now: Date, ownOutboundId?: string): Promise<string | null> {
   const config = behavior(settings);
   if (!followupsActive(settings)) return 'disabled';
   if (settings.auto_replies_paused) return 'paused';
@@ -95,7 +103,7 @@ export async function skipReason(db: DatabaseClient, f: Planned, settings: Owner
   if (!conv.data || conv.data.bot_paused === true) return 'conversation_paused';
   if (conv.data.demo_key) return 'demo';
   // After the assistant's last message nobody wrote — not the client, not the owner by hand.
-  const last = await lastMessage(db, f.tenant_id, f.conversation_id);
+  const last = await lastMessage(db, f.tenant_id, f.conversation_id, ownOutboundId);
   if (!last || !last.from_me || !last.outbound_message_id || new Date(last.created_at).getTime() !== new Date(f.episode_last_message_at).getTime()) return 'conversation_moved';
   // A request, a handoff to a person or a question to the owner in this dialog; or the client is booked.
   const since = new Date(new Date(f.episode_last_message_at).getTime() - config.followup_client_cooldown_days * 86_400_000).toISOString();
@@ -107,18 +115,20 @@ export async function skipReason(db: DatabaseClient, f: Planned, settings: Owner
   if (!noCalendar) check(booking.error, 'Bookings unavailable');
   if (booking.data?.length) return 'booked';
   // One touch per client per cooldown.
-  const recent = await db.from('followups').select('id').eq('tenant_id', f.tenant_id).eq('client_id', f.client_id).eq('status', 'sent').gte('sent_at', new Date(now.getTime() - config.followup_client_cooldown_days * 86_400_000).toISOString()).limit(1);check(recent.error, 'Follow-ups unavailable');
+  const recent = await db.from('followups').select('id').eq('tenant_id', f.tenant_id).eq('client_id', f.client_id).eq('status', 'sent').neq('id', f.id).gte('sent_at', new Date(now.getTime() - config.followup_client_cooldown_days * 86_400_000).toISOString()).limit(1);check(recent.error, 'Follow-ups unavailable');
   if (recent.data?.length) return 'cooldown';
   if (now.getTime() > new Date(f.episode_last_message_at).getTime() + config.followup_max_delay_hours * 3_600_000) return 'too_late';
   return null;
 }
 
-/** The touch text in the client's language: the owner's approved text, else the default; «Здравствуйте, {имя}!» when the name is known. */
-export function followupText(settings: OwnerSettings, language: string, values: { topic: string; assistantName: string; businessName: string; name: string | null }): string | null {
+/** The touch text in the client's language: only the owner's approved text (no approved text in this language — no touch); «Здравствуйте, {имя}!» when the name is known. */
+export function followupText(settings: OwnerSettings, language: string, values: { topic: string; assistantName: string; businessName: string; name: string | null }, draft?: string): string | null {
   if (!values.topic.trim()) return null;
-  const approved = behavior(settings).followup_text?.[language];
+  // `draft` — the example shown to the owner before approval (the text «да» would approve), never sent to a client.
+  const approved = draft ?? behavior(settings).followup_text?.[language];
   const fill = (t: string) => t.replace(/\{topic\}/g, values.topic).replace(/\{assistant_name\}/g, values.assistantName).replace(/\{business_name\}/g, values.businessName);
-  let text = approved ? fill(approved) : renderText(settings, 'client.followup', language, { topic: values.topic, assistant_name: values.assistantName, business_name: values.businessName });
+  if (!approved?.trim()) return null;
+  let text = fill(approved);
   if (values.name) {
     const greeting = renderText(settings, 'client.followup_named', language, { name: values.name });
     // The default starts with a bare greeting («Здравствуйте!» / «שלום!» / «Hi!»): it is replaced by the named one.
@@ -172,13 +182,32 @@ async function sendOne(db: DatabaseClient, provider: WhatsAppProvider, f: Planne
   const text = followupText(settings, language, { topic: f.topic, assistantName: String(profile.data?.assistant_name ?? '').trim(), businessName,
     name: usableFirstName(c?.preferred_name || c?.name, businessName, language) });
   if (!text || !c || !session.data?.session_name) { check((await skip(!text ? 'no_text' : 'no_session')).error, 'Follow-up update failed'); return; }
-  // Claim first: a crash after the send must not send twice.
-  const claimed = await db.from('followups').update({ status: 'sent', sent_at: now.toISOString() }).eq('id', f.id).eq('status', 'planned').select('id');check(claimed.error, 'Follow-up update failed');
-  if (!claimed.data?.length) return;
+  // The outbox first (the dedupe key makes a repeat after a crash the same row), then the touch is marked sent with it.
+  // The outbox checks every ban again right before the send (followupStillAllowed).
   const { enqueueMessage } = await import('../workers/outbound-queue.js');
   const queued = await enqueueMessage(db, f.tenant_id, provider, { session: String(session.data.session_name), chatId: c.whatsapp_jid, text }, { kind: 'followup', dedupeKey: `followup:${f.id}` });
-  check((await db.from('messages').insert({ conversation_id: f.conversation_id, tenant_id: f.tenant_id, from_me: true, body: text, msg_type: 'text', outbound_message_id: queued.id || null })).error, 'Message save failed');
-  check((await db.from('followups').update({ outbound_message_id: queued.id || null }).eq('id', f.id)).error, 'Follow-up update failed');
+  const claimed = await db.from('followups').update({ status: 'sent', sent_at: now.toISOString(), outbound_message_id: queued.id }).eq('id', f.id).eq('status', 'planned').select('id');check(claimed.error, 'Follow-up update failed');
+  if (!claimed.data?.length) return;
+  check((await db.from('messages').insert({ conversation_id: f.conversation_id, tenant_id: f.tenant_id, from_me: true, body: text, msg_type: 'text', outbound_message_id: queued.id })).error, 'Message save failed');
+}
+
+/**
+ * The outbox, right before the provider call: every ban again (the client may have written or refused, the owner may
+ * have paused, a day off may have been added since the touch was queued). Not allowed — the touch is skipped with the
+ * reason and its unsent record is removed from the dialog.
+ */
+export async function followupStillAllowed(db: DatabaseClient, outbound: { id: string; tenant_id: string; dedupe_key?: string | null }, now = new Date()): Promise<boolean> {
+  const id = String(outbound.dedupe_key ?? '').startsWith('followup:') ? String(outbound.dedupe_key).slice('followup:'.length) : null;
+  if (!id) return false;
+  const row = await db.from('followups').select('id,tenant_id,conversation_id,client_id,topic,episode_last_message_at,scheduled_for,status').eq('tenant_id', outbound.tenant_id).eq('id', id).maybeSingle();check(row.error, 'Follow-ups unavailable');
+  const f = row.data as (Planned & { status: string }) | null;
+  if (!f || !['planned', 'sent'].includes(f.status)) return false;
+  const settings = await loadOwnerSettings(db, f.tenant_id);
+  const reason = (await skipReason(db, f, settings, now, outbound.id)) ?? (allowedAt(now, await tenantCalendar(db, f.tenant_id, settings)) ? null : 'no_slot');
+  if (!reason) return true;
+  check((await db.from('followups').update({ status: 'skipped', skip_reason: reason, sent_at: null }).eq('id', f.id).in('status', ['planned', 'sent'])).error, 'Follow-up update failed');
+  check((await db.from('messages').delete().eq('tenant_id', f.tenant_id).eq('outbound_message_id', outbound.id)).error, 'Message delete failed');
+  return false;
 }
 
 /** Touches with no answer after followup_max_delay_hours get 'no_reply'. */

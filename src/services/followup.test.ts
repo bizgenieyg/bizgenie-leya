@@ -23,6 +23,11 @@ test('allowed time: the window, Friday cutoff, Saturday, blocked dates, days off
   assert.equal(allowedAt(at('2026-12-12T10:00:00Z'), cal()), false, 'Saturday');
   assert.equal(allowedAt(at('2026-12-07T10:00:00Z'), cal({ blocked: new Set(['2026-12-07']) })), false, 'a holiday from the list');
   assert.equal(allowedAt(at('2026-12-07T10:00:00Z'), cal({ daysOff: [{ start: '2026-12-06', end: '2026-12-07' }] })), false, 'business day off');
+  // A yearly day off entered with an earlier year still holds; a range over the new year wraps.
+  assert.equal(allowedAt(at('2026-12-07T10:00:00Z'), cal({ daysOff: [{ start: '2024-12-07', end: '2024-12-07', annual: true }] })), false, 'yearly day off');
+  assert.equal(allowedAt(at('2026-12-07T10:00:00Z'), cal({ daysOff: [{ start: '2024-12-07', end: '2024-12-07' }] })), true, 'a one-time day off in a past year');
+  assert.equal(allowedAt(at('2027-01-03T10:00:00Z'), cal({ daysOff: [{ start: '2024-12-30', end: '2025-01-04', annual: true }] })), false, 'yearly over the new year');
+  assert.equal(allowedAt(at('2027-01-05T10:00:00Z'), cal({ daysOff: [{ start: '2024-12-30', end: '2025-01-04', annual: true }] })), true, 'after the yearly range');
 });
 
 test('slot: not before the delay, moved to the next allowed time, never past the max delay', () => {
@@ -37,16 +42,18 @@ test('slot: not before the delay, moved to the next allowed time, never past the
 });
 
 const settings = (behavior: Record<string, unknown> = {}) => ({ time_zone: 'Asia/Jerusalem', behavior }) as unknown as OwnerSettings;
-test('text: the client language, the name greeting, no topic → nothing, the owner text', () => {
+test('text: only the approved text in the client language, the name greeting, no topic → nothing', () => {
   const v = { topic: 'маникюр с покрытием', assistantName: 'Лея', businessName: 'Ноготки', name: null };
-  const plain = followupText(settings(), 'ru', v)!;
-  assert.match(plain, /^Здравствуйте! Это Лея из Ноготки\. Вы спрашивали про маникюр с покрытием/);
-  const named = followupText(settings(), 'ru', { ...v, name: 'Анна' })!;
+  const approved = settings({ followup_text: { ru: 'Здравствуйте! Это {assistant_name} из {business_name}. Вы спрашивали про {topic}.', he: 'שלום! כאן {assistant_name}. {topic}' } });
+  assert.equal(followupText(approved, 'ru', v), 'Здравствуйте! Это Лея из Ноготки. Вы спрашивали про маникюр с покрытием.');
+  const named = followupText(approved, 'ru', { ...v, name: 'Анна' })!;
   assert.match(named, /^Здравствуйте, Анна! Это Лея/);
   assert.doesNotMatch(named, /Здравствуйте!.*Здравствуйте/);
-  assert.match(followupText(settings(), 'he', { ...v, topic: 'לק ג׳ל' })!, /^שלום! כאן Лея/);
-  assert.equal(followupText(settings(), 'ru', { ...v, topic: ' ' }), null, 'no topic — no touch');
-  assert.equal(followupText(settings(), 'ru', { ...v, assistantName: '' }), null, 'no empty placeholders');
+  assert.match(followupText(approved, 'he', { ...v, topic: 'לק ג׳ל' })!, /^שלום! כאן Лея/);
+  assert.equal(followupText(approved, 'en', v), null, 'no approved text in this language — no touch, never the unapproved default');
+  assert.equal(followupText(settings(), 'ru', v), null, 'nothing approved');
+  assert.equal(followupText(approved, 'ru', { ...v, topic: ' ' }), null, 'no topic — no touch');
+  assert.equal(followupText(approved, 'ru', { ...v, assistantName: '' }), null, 'no empty placeholders');
   const own = followupText(settings({ followup_text: { ru: 'Напомню про {topic} 🙂' } }), 'ru', { ...v, name: 'Анна' })!;
   assert.equal(own, 'Здравствуйте, Анна! Напомню про маникюр с покрытием 🙂');
 });
@@ -63,16 +70,12 @@ test('nightly review: a follow-up candidate only for in_progress with a short to
   assert.equal(r.findings[0]!.kind, 'sector_map_conflict');
 });
 
-test('sector map text: three sections, no facts; JSON from a fenced answer', () => {
-  const ok = 'Вступление.\n### Продажа\n- вопросы до цены\n### Поддержка\n- …\n### Общее\n- цены только из Фактов';
+test('sector map text: three sections within the limit (no regex check of facts); JSON from a fenced answer', () => {
+  const ok = 'Вступление.\n### Продажа\n- …\n### Поддержка\n- …\n### Общее\n- цены только из Фактов';
   assert.equal(validMapText(ok, 5000), true);
   assert.equal(validMapText(ok.replace('### Поддержка', '### Помощь'), 5000), false, 'a section is missing');
-  assert.equal(validMapText(`${ok}\n- консультация 100 ₪`, 5000), false, 'a price');
-  assert.equal(validMapText(`${ok}\n- процедура 45 мин`, 5000), false, 'a duration');
   assert.equal(validMapText(ok, 20), false, 'too long');
-  assert.equal(validMapText(`${ok}\n- отмена не позже чем за 24 часа`, 5000, 'шаблон: за 24 часа'), true, 'a rule kept from the template');
-  assert.equal(validMapText(`${ok}\n- не обещай 100% результат`, 5000), true, '«100 %» is a promise word, not a fact');
-  assert.equal(validMapText(`${ok}\n- скидка 10%`, 5000), false, 'a discount is a fact');
+  assert.equal(validMapText(`${ok}\n- отмена не позже чем за 24 часа`, 5000), true, 'numbers are not checked by a regex');
   const template = 'Вступление.\n### Продажа\n- Адрес один — не спрашивай.\n### Поддержка\n### Общее';
   assert.deepEqual(lostTemplateLines(`${template}\n- Для этой сферы: клиенты — невесты.`, template), [], 'additions only');
   assert.deepEqual(lostTemplateLines(template.replace('- Адрес один — не спрашивай.', '- Спроси район.'), template), ['- Адрес один — не спрашивай.'], 'a template rule rewritten');

@@ -90,6 +90,7 @@ knowledgeProfileRouter.post('/knowledge/owner-questions/:id', async (request, re
   const text = body.action === 'skip' ? 'skip' : typeof body.text === 'string' ? body.text.trim().slice(0, 5000) : '';
   if (!text) throw new HttpError(400, 'Empty answer', { code: 'source_empty' });
   const result = await answerOwnerQuestion(supabase, tenantId, row.data as unknown as OwnerQuestion, text, 'cabinet');
+  if (result.status === 'failed') throw new HttpError(503, 'Answer not saved', { code: 'source_model_unavailable' });
   await ensureInterviewJob(supabase, tenantId);
   response.json(result);
 });

@@ -135,7 +135,10 @@ export async function runTenantDailyReport(db: DatabaseClient, tenantId: string,
   const facts = factsMarkdown(await activeFacts(db, tenantId), null);
   const { activeInstructionFor } = await import('./instructions.service.js');
   const map = await activeInstructionFor(db, tenantId, 'general').catch(() => null);
-  const mapBlock = map?.source === 'sector' ? `\n\nКАРТА СФЕРЫ:\n${map.text}` : '';
+  // The map conflict check sees the owner's rules too: a map rule may disagree with them, not only with the facts.
+  const { activeRules, rulesBlock } = await import('./owner-rules.service.js');
+  const ownerRules = map?.source === 'sector' ? rulesBlock(await activeRules(db, tenantId)) : null;
+  const mapBlock = map?.source === 'sector' ? `\n\nКАРТА СФЕРЫ:\n${map.text}${ownerRules ? `\n\nПРАВИЛА ВЛАДЕЛЬЦА:\n${ownerRules}` : ''}` : '';
   const transcript = ids.map(id => `--- id: ${id}\n${dialogs.get(id)!.slice(-config.daily_report_dialog_messages).map(m => `${m.fromMe ? 'Ассистент' : 'Клиент'}: ${m.text}`).join('\n')}`).join('\n\n');
   const model = ai === undefined ? meterAI(db, tenantId, createAIProvider(), { purpose: 'daily_review' }) : ai;
   let raw = '';

@@ -255,6 +255,14 @@ export class OutboundProcessor {
         catch { console.error('outbound_stop_typing_failed'); }
       }
       if (row.deadline_at && Date.now() + 15_000 > Date.parse(row.deadline_at)) { await this.expire(row); return; }
+      if (row.kind === 'followup') {
+        const { followupStillAllowed } = await import('../services/followup.service.js');
+        if (!(await followupStillAllowed(this.db, row as OutboundRow & { dedupe_key?: string | null }))) {
+          const cancelled = await this.db.from('outbound_messages').update({ status: 'cancelled', started_at: null }).eq('id', row.id).eq('status', 'sending');
+          if (cancelled.error) throw new Error('Outbound cancellation failed');
+          return;
+        }
+      }
       const sent = await this.provider.sendMessage({ session: row.session, chatId: row.chat_id, text: row.text, ...(row.reply_to ? { replyTo: row.reply_to } : {}) });
       if (!sent.id) throw new Error('Outbound send not confirmed');
       sentId = sent.id;

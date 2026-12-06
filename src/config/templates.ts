@@ -219,6 +219,11 @@ export const TEMPLATE_DEFAULTS: Record<string,Record<string,string>> = {
     "he": "רשמתי: {facts}\nאם משהו לא מדויק — אפשר לענות בציטוט עם תיקון.",
     "en": "Saved: {facts}\nIf something is wrong, reply to this message with a correction."
   },
+  "owner.interview_save_failed": {
+    "ru": "Не получилось сохранить ответ. Пришлите его ещё раз чуть позже.",
+    "he": "לא הצלחתי לשמור את התשובה. שלחו אותה שוב מעט מאוחר יותר.",
+    "en": "I couldn't save the answer. Please send it again a bit later."
+  },
   "owner.interview_postponed": {
     "ru": "Хорошо, спрошу позже.",
     "he": "בסדר, אשאל מאוחר יותר.",

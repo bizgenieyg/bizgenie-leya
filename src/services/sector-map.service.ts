@@ -6,7 +6,7 @@ import type { WhatsAppProvider } from '../providers/whatsapp/whatsapp-provider.i
 import { SECTOR_PROMPT_DIR } from '../config/sector.js';
 import { templateForSector, type TemplateKey } from '../config/instruction-templates.js';
 import { meterAI } from './metered-providers.js';
-import { createAIProvider } from '../providers/ai/index.js';
+import { createTaskAIProvider } from '../providers/ai/index.js';
 import { behavior } from './runtime-settings.service.js';
 import { loadOwnerSettings } from './owner-settings.service.js';
 import { renderText } from './templates.service.js';
@@ -33,15 +33,11 @@ export function parseJsonObject(raw: string): Record<string, unknown> | null {
   if (start < 0 || end <= start) return null;
   try { const v = JSON.parse(raw.slice(start, end + 1)); return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null; } catch { return null; }
 }
-/** Map text check: the three sections and no digits that look like prices or durations (facts stay in the facts). */
-/** A fact-like number (price, duration) not already in the template the map is built from: the template's own rules stay. */
-const FACT = /(₪|\$|€|(?<!\d)(?!100\s*%)\d+\s*(шек|ш\.|nis|ils|руб|мин|час|дн|%))/giu;
-export function mapProblem(text: string, maxChars: number, base = ''): string | null {
+/** Map text check: not empty, within the limit, the three sections. Facts are kept out by the prompt (the task forbids a regex check). */
+export function mapProblem(text: string, maxChars: number): string | null {
   if (!text.trim()) return 'empty';
   if (text.length > Math.min(maxChars, MAX_INSTRUCTION_CHARS)) return 'too_long';
-  if (!['### Продажа', '### Поддержка', '### Общее'].every(h => text.includes(h))) return 'sections';
-  const allowed = new Set([...base.matchAll(FACT)].map(m => m[0].toLowerCase()));
-  return [...text.matchAll(FACT)].some(m => !allowed.has(m[0].toLowerCase())) ? 'fact' : null;
+  return ['### Продажа', '### Поддержка', '### Общее'].every(h => text.includes(h)) ? null : 'sections';
 }
 /** Lines of the template the map lost (a new map keeps the template verbatim and only adds; whitespace-normalised). */
 export function lostTemplateLines(text: string, template: string): string[] {
@@ -49,7 +45,7 @@ export function lostTemplateLines(text: string, template: string): string[] {
   const have = new Set(text.split('\n').map(norm));
   return template.split('\n').map(norm).filter(l => l && !have.has(l));
 }
-export const validMapText = (text: string, maxChars: number, base = ''): boolean => mapProblem(text, maxChars, base) === null;
+export const validMapText = (text: string, maxChars: number): boolean => mapProblem(text, maxChars) === null;
 
 type MapRow = { sector_key: string; names: Record<string, string>; description: string | null; template_key: string | null; notice_message_ids: string[] };
 export type Match = { key: string; existing: boolean; names: Record<string, string>; description: string };
@@ -75,22 +71,33 @@ async function templateText(db: DatabaseClient, key: TemplateKey): Promise<strin
 /** sector_map_max_chars, 0 = the template's length + 30 %. */
 const maxChars = (setting: number, template: string) => setting > 0 ? setting : Math.ceil(template.length * 1.3);
 
-/** A new map version, active at once (the previous one archived). */
-async function saveVersion(db: DatabaseClient, key: string, text: string, createdBy: string): Promise<number> {
-  const last = await db.from('assistant_instructions').select('version').eq('kind', 'sector').eq('sector_key', key).order('version', { ascending: false }).limit(1);
-  check(last.error, 'Sector map unavailable');
-  const version = Number(last.data?.[0]?.version ?? 0) + 1;
-  check((await db.from('assistant_instructions').update({ status: 'archived' }).eq('kind', 'sector').eq('sector_key', key).eq('status', 'active')).error, 'Sector map archive failed');
-  check((await db.from('assistant_instructions').insert({ kind: 'sector', sector_key: key, version, content: text, status: 'active', created_by: createdBy })).error, 'Sector map save failed');
-  return version;
+/**
+ * A new map version, active at once (the previous one archived) — one transaction (save_sector_map_version). With `create`
+ * the map row is made in the same transaction; null — the map already existed (another job made it), nothing saved.
+ */
+async function saveVersion(db: DatabaseClient, key: string, text: string, createdBy: string, create?: { names: Record<string, string>; description: string | null; templateKey: string }): Promise<number | null> {
+  const r = await db.rpc('save_sector_map_version', { p_sector_key: key, p_content: text, p_created_by: createdBy, p_create: Boolean(create),
+    p_names: create?.names ?? {}, p_description: create?.description ?? null, p_template_key: create?.templateKey ?? null });
+  check(r.error, 'Sector map save failed');
+  return r.data === null || r.data === undefined ? null : Number(r.data);
+}
+
+/** The match is written only if the owner did not change the sector meanwhile; changed — 'changed' (the job runs again at once). */
+async function setSectorKey(db: DatabaseClient, tenantId: string, sector: string, key: string): Promise<boolean> {
+  const r = await db.from('tenants').update({ sector_key: key }).eq('id', tenantId).eq('business_sector', sector).select('id');check(r.error, 'Tenant update failed');
+  return Boolean(r.data?.length);
 }
 
 /** The background job: 'done' (sector_key set or nothing to do) or 'retry' (no model answer, no template). */
-export async function runSectorMap(db: DatabaseClient, tenantId: string, provider: WhatsAppProvider | null, ai?: AIProvider | null): Promise<'done' | 'retry'> {
+export async function runSectorMap(db: DatabaseClient, tenantId: string, provider: WhatsAppProvider | null, ai?: AIProvider | null): Promise<'done' | 'retry' | 'changed'> {
   const tenant = await db.from('tenants').select('business_sector,sector_key').eq('id', tenantId).maybeSingle();check(tenant.error, 'Tenant unavailable');
-  const sector = typeof tenant.data?.business_sector === 'string' ? tenant.data.business_sector.trim() : '';
-  if (!sector) { check((await db.from('tenants').update({ sector_key: null }).eq('id', tenantId)).error, 'Tenant update failed'); return 'done'; }
-  const model = ai === undefined ? meterAI(db, tenantId, createAIProvider(), { purpose: 'sector_map' }) : ai;
+  const raw = typeof tenant.data?.business_sector === 'string' ? tenant.data.business_sector : '', sector = raw.trim();
+  if (!sector) {
+    const r = await db.from('tenants').update({ sector_key: null }).eq('id', tenantId).select('business_sector');check(r.error, 'Tenant update failed');
+    return String(r.data?.[0]?.business_sector ?? '').trim() ? 'changed' : 'done';
+  }
+  // A service call: the task model, not counted in the client's monthly messages, within the service-call limits.
+  const model = ai === undefined ? meterAI(db, tenantId, createTaskAIProvider(), { purpose: 'sector_map', billable_message: false }) : ai;
   if (!model) return 'retry';
   const maps = await db.from('sector_maps').select('sector_key,names,description,template_key,notice_message_ids');check(maps.error, 'Sector maps unavailable');
   let match: Match | null = null;
@@ -104,22 +111,19 @@ export async function runSectorMap(db: DatabaseClient, tenantId: string, provide
     let text = '', problem: string | null = 'empty';
     const base = `СФЕРА: ${match.names.ru} — ${match.description}\n\nШАБЛОН:\n${template}`;
     for (let attempt = 0; attempt < 2 && problem; attempt++) {
-      const feedback = attempt && problem ? `\n\nПРЕДЫДУЩИЙ ВАРИАНТ ОТКЛОНЁН: ${problem === 'too_long' ? `длиннее ${limit} символов — шаблон оставь целиком, сократи только дописанное до ${Math.max(0, limit - template.length)} символов` : problem === 'fact' ? 'в нём цифры цен или сроков — убери их' : problem === 'template_changed' ? `строки шаблона изменены или удалены — скопируй шаблон дословно, только дописывай; потеряно, например: «${lostTemplateLines(text, template)[0]!.slice(0, 200)}»` : 'нет разделов «### Продажа», «### Поддержка», «### Общее»'}.` : '';
+      const feedback = attempt && problem ? `\n\nПРЕДЫДУЩИЙ ВАРИАНТ ОТКЛОНЁН: ${problem === 'too_long' ? `длиннее ${limit} символов — шаблон оставь целиком, сократи только дописанное до ${Math.max(0, limit - template.length)} символов` : problem === 'template_changed' ? `строки шаблона изменены или удалены — скопируй шаблон дословно, только дописывай; потеряно, например: «${lostTemplateLines(text, template)[0]!.slice(0, 200)}»` : 'нет разделов «### Продажа», «### Поддержка», «### Общее»'}.` : '';
       try { text = (await model.generateReply({ systemPrompt: (await sectorPrompt('map')).replace('{max_chars}', String(limit)).replace('{extra_chars}', String(Math.max(0, Math.floor((limit - template.length) * 0.9)))), userMessage: base + feedback, generation: { maxOutputTokens: 8192 } })).text.trim(); }
       catch { console.warn('sector_map_unavailable', { tenantId }); return 'retry'; }
-      problem = mapProblem(text, limit, template) ?? (lostTemplateLines(text, template).length ? 'template_changed' : null);
-      if (problem) console.warn('sector_map_invalid', { tenantId, problem, chars: text.length, limit, lost: problem === 'template_changed' ? lostTemplateLines(text, template).length : 0, tokens: [...text.matchAll(FACT)].map(m => m[0]).slice(0, 5) });
+      problem = mapProblem(text, limit) ?? (lostTemplateLines(text, template).length ? 'template_changed' : null);
+      if (problem) console.warn('sector_map_invalid', { tenantId, problem, chars: text.length, limit, lost: problem === 'template_changed' ? lostTemplateLines(text, template).length : 0 });
     }
     if (problem) return 'retry';
-    const inserted = await db.from('sector_maps').insert({ sector_key: match.key, names: match.names, description: match.description || null, template_key: templateKey });
-    if (inserted.error?.code !== '23505') {
-      check(inserted.error, 'Sector map save failed');
-      await saveVersion(db, match.key, text, 'model');
+    const saved = await saveVersion(db, match.key, text, 'model', { names: match.names, description: match.description || null, templateKey });
+    if (saved !== null) {
       if (provider) await noticeOperator(db, provider, model, match.key, match.names.ru ?? match.key, text, 'new').catch(() => console.warn('sector_map_notice_failed', { tenantId }));
     }
   }
-  check((await db.from('tenants').update({ sector_key: match.key }).eq('id', tenantId)).error, 'Tenant update failed');
-  return 'done';
+  return await setSectorKey(db, tenantId, raw, match.key) ? 'done' : 'changed';
 }
 
 /** The business sector changed: match it again in the background (one pending job per business). */
@@ -157,7 +161,7 @@ export async function sectorMapByNotice(db: DatabaseClient, outboundIds: string[
 
 /** The operator quoted a map notice: the model applies only the requested change; the new version is active at once. */
 export async function editSectorMap(db: DatabaseClient, provider: WhatsAppProvider, platformTenant: string, key: string, request: string, ai?: AIProvider | null): Promise<'updated' | 'failed'> {
-  const model = ai === undefined ? meterAI(db, platformTenant, createAIProvider(), { purpose: 'sector_map' }) : ai;
+  const model = ai === undefined ? meterAI(db, platformTenant, createTaskAIProvider(), { purpose: 'sector_map', billable_message: false }) : ai;
   const current = await db.from('assistant_instructions').select('content').eq('kind', 'sector').eq('sector_key', key).eq('status', 'active').maybeSingle();check(current.error, 'Sector map unavailable');
   const map = await db.from('sector_maps').select('names,template_key').eq('sector_key', key).maybeSingle();check(map.error, 'Sector map unavailable');
   if (!model || typeof current.data?.content !== 'string' || !map.data) return 'failed';
@@ -167,7 +171,7 @@ export async function editSectorMap(db: DatabaseClient, provider: WhatsAppProvid
   let v: Record<string, unknown> | null = null;
   try { v = parseJsonObject((await model.generateReply({ systemPrompt: (await sectorPrompt('edit')).replace('{max_chars}', String(limit)), userMessage: `КАРТА:\n${current.data.content}\n\nПРОСЬБА ОПЕРАТОРА:\n${request.slice(0, 2000)}`, generation: { maxOutputTokens: 8192 } })).text); }
   catch { console.warn('sector_map_edit_unavailable', { key }); }
-  if (!v || typeof v.text !== 'string' || !validMapText(v.text, limit, template)) return 'failed';
+  if (!v || typeof v.text !== 'string' || !validMapText(v.text, limit)) return 'failed';
   await saveVersion(db, key, v.text.trim(), 'operator');
   const names = (map.data.names ?? {}) as Record<string, string>;
   await noticeOperator(db, provider, model, key, names.ru ?? key, v.text, 'updated', typeof v.change === 'string' ? v.change.slice(0, 200) : '');

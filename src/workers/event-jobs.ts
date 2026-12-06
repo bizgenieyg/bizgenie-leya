@@ -48,8 +48,14 @@ async function runSectorMapJob(db: DatabaseClient, job: ScheduledJob, now: Date)
   if (!job.tenant_id) return;
   const { runSectorMap } = await import('../services/sector-map.service.js');
   const { SECTOR_MAP_MAX_ATTEMPTS } = await import('../config/sector.js');
-  let result: 'done' | 'retry' = 'retry';
+  let result: 'done' | 'retry' | 'changed' = 'retry';
   try { result = await runSectorMap(db, job.tenant_id, createWhatsAppProvider()); } catch { console.error('sector_map_failed', { tenantId: job.tenant_id }); }
+  // The owner changed the sector while the job ran: run again now for the new one (the attempts start over).
+  if (result === 'changed') {
+    check((await db.from('scheduled_jobs').update({ status: 'pending', scheduled_at: now.toISOString(), payload: { attempts: 0 } }).eq('id', job.id).eq('status', 'sending')).error);
+    scheduleWake(now);
+    return;
+  }
   const attempts = Number((job.payload as { attempts?: number } | null)?.attempts ?? 0) + 1;
   if (result === 'done' || attempts >= SECTOR_MAP_MAX_ATTEMPTS) {
     check((await db.from('scheduled_jobs').update({ status: result === 'done' ? 'sent' : 'failed', executed_at: now.toISOString() }).eq('id', job.id)).error);

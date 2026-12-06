@@ -107,4 +107,28 @@ alter table public.quality_findings drop constraint if exists quality_findings_k
 alter table public.quality_findings add constraint quality_findings_kind_check
   check (kind in ('price_not_in_facts','term_not_in_facts','promise_for_owner','contradicts_facts','sector_map_conflict','other'));
 
+-- 8. A sector map version is saved in one transaction: (with p_create) the map row, the old version archived, the new one
+--    active. Null: p_create and the map already exists (another job made it) — nothing saved. Service role only.
+create or replace function public.save_sector_map_version(p_sector_key text, p_content text, p_created_by text, p_create boolean,
+  p_names jsonb, p_description text, p_template_key text)
+returns integer language plpgsql security invoker set search_path = public as $$
+declare v_version integer;
+begin
+  if p_create then
+    insert into public.sector_maps(sector_key, names, description, template_key)
+      values (p_sector_key, coalesce(p_names, '{}'::jsonb), p_description, p_template_key)
+      on conflict (sector_key) do nothing;
+    if not found then return null; end if;
+  else
+    perform 1 from public.sector_maps where sector_key = p_sector_key for update;
+  end if;
+  select coalesce(max(version), 0) + 1 into v_version from public.assistant_instructions where kind = 'sector' and sector_key = p_sector_key;
+  update public.assistant_instructions set status = 'archived' where kind = 'sector' and sector_key = p_sector_key and status = 'active';
+  insert into public.assistant_instructions(kind, sector_key, version, content, status, created_by)
+    values ('sector', p_sector_key, v_version, p_content, 'active', p_created_by);
+  return v_version;
+end $$;
+revoke all on function public.save_sector_map_version(text, text, text, boolean, jsonb, text, text) from public, anon, authenticated;
+grant execute on function public.save_sector_map_version(text, text, text, boolean, jsonb, text, text) to service_role;
+
 commit;

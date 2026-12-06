@@ -3,8 +3,10 @@ import test from 'node:test';
 import { createTestDatabase, pgliteDatabaseClient } from './test-support/pglite-harness.js';
 import { runSectorMap } from './sector-map.service.js';
 import { activeInstructionFor } from './instructions.service.js';
-import { planFollowups, recordClientTurn, skipReason } from './followup.service.js';
-import { saveSectorRules, addSectorQuestions, questionText } from './owner-interview.service.js';
+import { planFollowups, recordClientTurn, skipReason, followupStillAllowed, runFollowups } from './followup.service.js';
+import { settleAllOutboundQueues } from '../workers/outbound-queue.js';
+import type { WhatsAppProvider } from '../providers/whatsapp/whatsapp-provider.interface.js';
+import { saveSectorRules, addSectorQuestions, questionText, answerOwnerQuestion, type OwnerQuestion } from './owner-interview.service.js';
 import { saveRuntimeSettings } from './runtime-settings.service.js';
 import { loadOwnerSettings, invalidateOwnerSettings } from './owner-settings.service.js';
 import type { AIProvider } from '../providers/ai/ai-provider.interface.js';
@@ -47,13 +49,48 @@ test('sector map: built once in the background, shared by the same sector in ano
     assert.equal(calls.length, 1);
     assert.equal((await f.pg.query('select 1 from sector_maps')).rows.length, 1);
     assert.equal((await activeInstructionFor(f.db, second, 'service_booking'))?.sectorKey, 'cosmetology');
-    // A map with a price is refused: the business keeps its template and the job retries.
+    // A map that rewrote a template line is refused twice: the business keeps its template and the job retries.
     const third = await f.tenant('барбер');
-    assert.equal(await runSectorMap(f.db, third, null, scripted([JSON.stringify({ key: 'barber', existing: false, names: { ru: 'Барбер' }, description: '' }), `${MAP}\n- стрижка 80 ₪`])), 'retry');
+    const rewritten = MAP.replace('Шаблон записи.', 'Спроси район.');
+    assert.equal(await runSectorMap(f.db, third, null, scripted([JSON.stringify({ key: 'barber', existing: false, names: { ru: 'Барбер' }, description: '' }), rewritten, rewritten])), 'retry');
     assert.equal((await activeInstructionFor(f.db, third, 'service_booking'))?.source, 'template');
+    assert.equal((await f.pg.query("select 1 from sector_maps where sector_key='barber'")).rows.length, 0);
     // Its own instruction still wins over the map.
     await f.pg.query("insert into assistant_instructions(kind,tenant_id,version,content,status) values('business',$1,1,'своя','active')", [ira]);
     assert.equal((await activeInstructionFor(f.db, ira, 'service_booking'))?.source, 'business');
+  } finally { await f.pg.close(); }
+});
+
+test('sector map: the map row and its active version are saved together; a sector changed during the job is not overwritten', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('косметолог');
+    const match = JSON.stringify({ key: 'cosmetology', existing: false, names: { ru: 'Косметология' }, description: '' });
+    // The version insert fails: no map row is left behind without its text.
+    await f.pg.query("create function fail_sector_insert() returns trigger language plpgsql as $$ begin raise exception 'boom'; end $$");
+    await f.pg.query("create trigger fail_sector before insert on assistant_instructions for each row when (new.kind = 'sector') execute function fail_sector_insert()");
+    await assert.rejects(runSectorMap(f.db, t, null, scripted([match, MAP])));
+    assert.equal((await f.pg.query('select 1 from sector_maps')).rows.length, 0, 'nothing half-saved');
+    await f.pg.query('drop trigger fail_sector on assistant_instructions');
+    // The owner changes the sector while the model answers: the old match is not written; the job runs again.
+    const changing: AIProvider = { async generateReply() { await f.pg.query("update tenants set business_sector='риелтор' where id=$1", [t]); return { text: JSON.stringify({ key: 'cosmetology', existing: true, names: {}, description: '' }) }; } } as AIProvider;
+    await f.pg.query("insert into sector_maps(sector_key,names) values('cosmetology','{}')");
+    assert.equal(await runSectorMap(f.db, t, null, changing), 'changed');
+    assert.equal((await f.pg.query<{ sector_key: string | null }>('select sector_key from tenants where id=$1', [t])).rows[0]!.sector_key, null);
+  } finally { await f.pg.close(); }
+});
+
+test('sector question: rules that could not be saved leave the question open and write nothing', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('маникюр');
+    await addSectorQuestions(f.db, t);
+    const q = (await f.pg.query("select * from owner_questions where tenant_id=$1 and topic='sector-0'", [t])).rows[0] as unknown as OwnerQuestion;
+    const down = { async generateReply(): Promise<never> { throw new Error('down'); } } as AIProvider;
+    const result = await answerOwnerQuestion(f.db, t, q, 'Клиентки боятся аллергии', 'whatsapp', { taskAI: down, embedder: null });
+    assert.equal(result.status, 'failed');
+    assert.equal((await f.pg.query<{ status: string }>('select status from owner_questions where id=$1', [q.id])).rows[0]!.status, 'open');
+    assert.equal((await f.pg.query('select 1 from knowledge_sources where tenant_id=$1', [t])).rows.length, 0);
   } finally { await f.pg.close(); }
 });
 
@@ -136,5 +173,80 @@ test('RLS on followups: members read their own, viewers cannot write, other tena
     assert.equal((await as(viewer, "update followups set topic='x' returning id")).length, 0, 'viewer cannot write');
     assert.equal((await as(owner, "update followups set topic='x' returning id")).length, 1);
     await assert.rejects(as(owner, 'select 1 from sector_maps'), 'sector maps are service-only');
+  } finally { await f.pg.close(); }
+});
+
+test('follow-up send: the outbox row first, then «sent»; every ban is checked again right before the provider call', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('маникюр');
+    await saveRuntimeSettings(f.db, t, { followup_enabled: true, followup_text: { ru: 'Напомню про {topic}', he: 'תזכורת: {topic}', en: 'About {topic}' } });
+    invalidateOwnerSettings(f.db, t);
+    await f.pg.query("update tenants set business_name='Ноготки' where id=$1", [t]);
+    await f.pg.query("insert into assistant_profiles(tenant_id,assistant_name) values($1,'Лея') on conflict (tenant_id) do update set assistant_name='Лея'", [t]);
+    await f.pg.query("insert into whatsapp_instances(tenant_id,session_name,waha_url) values($1,'s1','http://waha.test')", [t]);
+    const client = ((await f.db.from('clients').insert({ tenant_id: t, phone: '972500000201', whatsapp_jid: '972500000201@c.us' }).select('id').single()).data as { id: string }).id;
+    const conv = (await f.pg.query<{ id: string }>('insert into conversations(tenant_id,client_id) values($1,$2) returning id', [t, client])).rows[0]!.id;
+    const out = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority) values($1,'s1','x@c.us','ответ','reply',gen_random_uuid()::text,'sent',0) returning id", [t])).rows[0]!.id;
+    await f.pg.query("insert into messages(tenant_id,conversation_id,from_me,body,created_at) values($1,$2,false,'сколько стоит?','2026-12-06T12:59:00Z')", [t, conv]);
+    await f.pg.query("insert into messages(tenant_id,conversation_id,from_me,body,created_at,outbound_message_id) values($1,$2,true,'120 ₪','2026-12-06T13:00:00Z',$3)", [t, conv, out]);
+    const plan = async () => (await f.pg.query<{ id: string }>("insert into followups(tenant_id,conversation_id,client_id,topic,episode_last_message_at,scheduled_for) values($1,$2,$3,'гель-лак','2026-12-06T13:00:00Z','2026-12-07T13:00:00Z') returning id", [t, conv, client])).rows[0]!.id;
+    const sent: string[] = [];
+    const provider = { async sendMessage(input: { text: string }) { sent.push(input.text); return { id: `w${sent.length}` }; } } as unknown as WhatsAppProvider;
+    const now = new Date('2026-12-07T13:00:00Z');
+
+    // The outbox write fails: the touch stays planned (not «sent» with nothing queued).
+    const id1 = await plan();
+    await f.pg.query("create function fail_outbox() returns trigger language plpgsql as $$ begin raise exception 'boom'; end $$");
+    await f.pg.query("create trigger fail_outbox before insert on outbound_messages for each row when (new.kind = 'followup') execute function fail_outbox()");
+    await runFollowups(f.db, () => provider, now);
+    assert.equal((await f.pg.query<{ status: string }>('select status from followups where id=$1', [id1])).rows[0]!.status, 'planned');
+    await f.pg.query('drop trigger fail_outbox on outbound_messages');
+
+    // Queued (the touch already «sent»): before the provider call the client refused — the touch is skipped, its record removed.
+    const queue = async (id: string) => {
+      const q = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority) values($1,'s1','972500000201@c.us','Напомню про гель-лак','followup',$2,'sending',3) returning id", [t, `followup:${id}`])).rows[0]!.id;
+      await f.pg.query("update followups set status='sent',sent_at=$2,outbound_message_id=$3 where id=$1", [id, now.toISOString(), q]);
+      await f.pg.query("insert into messages(tenant_id,conversation_id,from_me,body,created_at,outbound_message_id) values($1,$2,true,'Напомню про гель-лак','2026-12-07T13:00:00Z',$3)", [t, conv, q]);
+      return { id: q, tenant_id: t, dedupe_key: `followup:${id}` };
+    };
+    const first = await queue(id1);
+    assert.equal(await followupStillAllowed(f.db, first, now), true, 'its own record and its own «sent» do not stop it');
+    await f.pg.query('update clients set no_followup_at=now() where id=$1', [client]);
+    assert.equal(await followupStillAllowed(f.db, first, now), false);
+    assert.deepEqual((await f.pg.query('select status,skip_reason,sent_at from followups where id=$1', [id1])).rows[0], { status: 'skipped', skip_reason: 'refused', sent_at: null });
+    assert.equal((await f.pg.query('select 1 from messages where outbound_message_id=$1', [first.id])).rows.length, 0);
+    await f.pg.query('update clients set no_followup_at=null where id=$1', [client]);
+    await f.pg.query('delete from followups; delete from outbound_messages where kind=$1', ['followup']).catch(async () => { await f.pg.query('delete from followups'); await f.pg.query("delete from outbound_messages where kind='followup'"); });
+
+    // Through the outbox: the client wrote after the touch was queued — it is not sent and the outbox row is cancelled.
+    const id2 = await plan();
+    await f.pg.query("insert into messages(tenant_id,conversation_id,from_me,body,created_at) values($1,$2,false,'уже записалась','2026-12-07T13:00:01Z')", [t, conv]);
+    await f.pg.query("update followups set status='sent',sent_at=$2 where id=$1", [id2, now.toISOString()]);
+    const { enqueueMessage } = await import('../workers/outbound-queue.js');
+    await enqueueMessage(f.db, t, provider, { session: 's1', chatId: '972500000201@c.us', text: 'Напомню про гель-лак' }, { kind: 'followup', dedupeKey: `followup:${id2}` });
+    await settleAllOutboundQueues();
+    assert.equal(sent.length, 0, 'not sent');
+    assert.equal((await f.pg.query<{ status: string }>('select status from followups where id=$1', [id2])).rows[0]!.status, 'skipped');
+    assert.equal((await f.pg.query<{ status: string }>("select status from outbound_messages where kind='followup'")).rows[0]!.status, 'cancelled');
+  } finally { await f.pg.close(); }
+});
+
+test('follow-up offer: the owner sees the default text with an example filled in, before approving it', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('маникюр');
+    await f.pg.query("update tenants set business_name='Ноготки' where id=$1", [t]);
+    await f.pg.query("insert into assistant_profiles(tenant_id,assistant_name) values($1,'Лея') on conflict (tenant_id) do update set assistant_name='Лея'", [t]);
+    await saveRuntimeSettings(f.db, t, { owner_language: 'ru' });
+    invalidateOwnerSettings(f.db, t);
+    const { offerFollowupText } = await import('./followup-owner.service.js');
+    const offer = (await offerFollowupText(f.db, t))!;
+    assert.match(offer.text, /Здравствуйте! Это Лея из Ноготки\. Вы спрашивали про запись на следующую неделю/);
+    // The cabinet gets the default text and the real names for its example.
+    const { readRuntimeSettings } = await import('./runtime-settings.service.js');
+    const read = await readRuntimeSettings(f.db, t) as unknown as { followup_text_defaults: Record<string, string>; followup_example: { assistant_name: string; business_name: string; topic: Record<string, string> } };
+    assert.match(read.followup_text_defaults.ru!, /\{topic\}/);
+    assert.deepEqual([read.followup_example.assistant_name, read.followup_example.business_name, read.followup_example.topic.he], ['Лея', 'Ноготки', 'תור לשבוע הבא']);
   } finally { await f.pg.close(); }
 });
