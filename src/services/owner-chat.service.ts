@@ -50,7 +50,7 @@ export function normalizeSetting(key: string, value: unknown): { key: ChatSettin
       const name = typeof o.name === 'string' && o.name.trim() ? o.name.trim().slice(0, 120) : '';
       return { key: k, value: { start_date: o.start_date, end_date: end, name } };
     }
-    case 'daily_report_enabled': case 'polish_owner_answer': case 'auto_replies_paused': { const b = bool(value); return b === null ? null : { key: k, value: b }; }
+    case 'daily_report_enabled': case 'polish_owner_answer': case 'auto_replies_paused': case 'followup_enabled': { const b = bool(value); return b === null ? null : { key: k, value: b }; }
     case 'daily_report_time': return time(value) ? { key: k, value } : null;
     case 'auto_resume_hours': { const n = Number(value); return Number.isSafeInteger(n) && n >= 1 && n <= 48 ? { key: k, value: n } : null; }
     case 'assistant_name': return typeof value === 'string' && value.trim() && value.trim().length <= 60 && !/[<>{}]/.test(value) ? { key: k, value: value.trim() } : null;

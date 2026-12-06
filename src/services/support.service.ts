@@ -73,6 +73,13 @@ async function supportGroup(db: DatabaseClient, provider: WhatsAppProvider, p: {
   try { return await creating; } finally { creating = null; }
 }
 
+/** Z22: the operator's group (created on first use), for sector-map notices. */
+export async function platformChat(db: DatabaseClient, provider: WhatsAppProvider): Promise<{ tenant: string; session: string; chat: string } | null> {
+  const p = await platform(db);
+  const chat = p ? await supportGroup(db, provider, p) : null;
+  return p && chat ? { tenant: p.tenant, session: p.session, chat } : null;
+}
+
 /** The request a queued message to the operator was sent for — its dedupe key is «support:<request id>…». */
 async function requestByQueue<T>(db: DatabaseClient, tenantId: string, outboundIds: string[], columns: string): Promise<T | undefined> {
   if (!outboundIds.length) return undefined;
@@ -161,6 +168,10 @@ export async function handleSupportGroupMessage(db: DatabaseClient, provider: Wh
   const quoted = normalized.kind === 'message' ? normalized.replyToId : null;
   if (!quoted) return true;
   const outboundIds = await outboundIdsForProviderId(db, tenantId, quoted);
+  // Z22: a quote of a sector-map notice is an edit of that map.
+  const { sectorMapByNotice, editSectorMap } = await import('./sector-map.service.js');
+  const sectorKey = await sectorMapByNotice(db, outboundIds);
+  if (sectorKey) { if (await editSectorMap(db, provider, tenantId, sectorKey, text) === 'failed') console.warn('sector_map_edit_failed', { sectorKey }); return true; }
   type Found = { id: string; tenant_id: string; owner_message_ids: string[] };
   const request = await requestBy<Found>(db, 'operator_message_ids', [replyId(quoted), quoted, ...outboundIds], 'id,tenant_id,owner_message_ids')
     ?? await requestByQueue<Found>(db, tenantId, outboundIds, 'id,tenant_id,owner_message_ids');

@@ -2,7 +2,7 @@
  * Task Z: the answer is plain text with service labels at the end. Code parses the labels and strips them from
  * the client text. Z12: no checks rewrite the answer; the text after [[REQUEST]] is the model's card for the owner.
  */
-export const LABEL_NAMES = ['OFFER', 'REQUEST', 'ASK_OWNER', 'HUMAN', 'DATA_REQUEST', 'DEMO_START', 'DEMO_END'] as const;
+export const LABEL_NAMES = ['OFFER', 'REQUEST', 'ASK_OWNER', 'HUMAN', 'DATA_REQUEST', 'DEMO_START', 'DEMO_END', 'NO_FOLLOWUP'] as const;
 export type LabelName = (typeof LABEL_NAMES)[number];
 export interface Label { name: LabelName; value: string | null }
 export interface ParsedReply { text: string; labels: Label[]; unknown: string[]; card?: string }

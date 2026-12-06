@@ -43,9 +43,63 @@ async function runDailyReportJob(db: DatabaseClient, job: ScheduledJob, now: Dat
   scheduleWake(next);
 }
 
+/** Z22: match the business sector to a map; a failed attempt retries in an hour, at most SECTOR_MAP_MAX_ATTEMPTS times. */
+async function runSectorMapJob(db: DatabaseClient, job: ScheduledJob, now: Date): Promise<void> {
+  if (!job.tenant_id) return;
+  const { runSectorMap } = await import('../services/sector-map.service.js');
+  const { SECTOR_MAP_MAX_ATTEMPTS } = await import('../config/sector.js');
+  let result: 'done' | 'retry' = 'retry';
+  try { result = await runSectorMap(db, job.tenant_id, createWhatsAppProvider()); } catch { console.error('sector_map_failed', { tenantId: job.tenant_id }); }
+  const attempts = Number((job.payload as { attempts?: number } | null)?.attempts ?? 0) + 1;
+  if (result === 'done' || attempts >= SECTOR_MAP_MAX_ATTEMPTS) {
+    check((await db.from('scheduled_jobs').update({ status: result === 'done' ? 'sent' : 'failed', executed_at: now.toISOString() }).eq('id', job.id)).error);
+    return;
+  }
+  const next = new Date(now.getTime() + 3_600_000);
+  check((await db.from('scheduled_jobs').update({ status: 'pending', scheduled_at: next.toISOString(), payload: { attempts } }).eq('id', job.id).eq('status', 'sending')).error);
+  scheduleWake(next);
+}
+
+/** Z22: one system-wide job sends planned follow-up touches; wakes at the earliest planned one, at least hourly. */
+export async function ensureFollowupsJob(db: DatabaseClient, now = new Date()): Promise<void> {
+  const active = await db.from('scheduled_jobs').select('scheduled_at').eq('job_type', 'followups').in('status', ['pending', 'sending']).limit(1);check(active.error);
+  if (active.data?.length) {
+    if (new Date(String(active.data[0]!.scheduled_at)) > now) check((await db.from('scheduled_jobs').update({ scheduled_at: now.toISOString() }).eq('job_type', 'followups').eq('status', 'pending')).error);
+    scheduleWake(now); return;
+  }
+  const inserted = await db.from('scheduled_jobs').insert({ tenant_id: null, job_type: 'followups', payload: {}, scheduled_at: now.toISOString(), status: 'pending' });
+  if (inserted.error?.code !== '23505') check(inserted.error);
+  scheduleWake(now);
+}
+async function runFollowupsJob(db: DatabaseClient, job: ScheduledJob, now: Date): Promise<void> {
+  const { runFollowups } = await import('../services/followup.service.js');
+  const due = await runFollowups(db, createWhatsAppProvider, now);
+  const hour = new Date(now.getTime() + 3_600_000);
+  const next = due && due < hour ? new Date(Math.max(due.getTime(), now.getTime() + 1000)) : hour;
+  check((await db.from('scheduled_jobs').update({ status: 'pending', scheduled_at: next.toISOString(), executed_at: now.toISOString(), error: null }).eq('id', job.id).eq('status', 'sending')).error);
+  scheduleWake(next);
+}
+/** Z22: one system-wide hourly job sends each business its weekly «Поняла так…» at the operator's day and hour. */
+export async function ensureSectorWeeklyJob(db: DatabaseClient, now = new Date()): Promise<void> {
+  const active = await db.from('scheduled_jobs').select('scheduled_at').eq('job_type', 'sector_weekly').in('status', ['pending', 'sending']).limit(1);check(active.error);
+  if (active.data?.length) { scheduleWake(new Date(String(active.data[0]!.scheduled_at))); return; }
+  const inserted = await db.from('scheduled_jobs').insert({ tenant_id: null, job_type: 'sector_weekly', payload: {}, scheduled_at: now.toISOString(), status: 'pending' });
+  if (inserted.error?.code !== '23505') check(inserted.error);
+  scheduleWake(now);
+}
+async function runSectorWeeklyJob(db: DatabaseClient, job: ScheduledJob, now: Date): Promise<void> {
+  const { runWeeklyProposals } = await import('../services/weekly-proposal.service.js');
+  await runWeeklyProposals(db, createWhatsAppProvider, now);
+  const next = new Date(Math.floor(now.getTime() / 3_600_000) * 3_600_000 + 3_660_000);
+  check((await db.from('scheduled_jobs').update({ status: 'pending', scheduled_at: next.toISOString(), executed_at: now.toISOString(), error: null }).eq('id', job.id).eq('status', 'sending')).error);
+  scheduleWake(next);
+}
+
 export async function seedDurableJobs(db: DatabaseClient, now = new Date()): Promise<void> {
   await ensureRetentionSweep(db, now);
   await ensureDailyReportJob(db, now);
+  await ensureFollowupsJob(db, now);
+  await ensureSectorWeeklyJob(db, now);
   const instances = await db.from('whatsapp_instances').select('tenant_id,session_name');check(instances.error);
   const settingsByTenant = new Map<string, Awaited<ReturnType<typeof loadOwnerSettings>>>();
   for (const row of instances.data ?? []) {
@@ -140,6 +194,9 @@ export async function runEventJob(db: DatabaseClient, job: ScheduledJob): Promis
   const now = new Date();
   if (job.job_type === 'retention_sweep') return runRetentionSweep(db, job, now);
   if (job.job_type === 'daily_report') return runDailyReportJob(db, job, now);
+  if (job.job_type === 'sector_map') return runSectorMapJob(db, job, now);
+  if (job.job_type === 'followups') return runFollowupsJob(db, job, now);
+  if (job.job_type === 'sector_weekly') return runSectorWeeklyJob(db, job, now);
   if (job.job_type === 'owner_escalation') {
     await runDueScheduledEscalations(db, createWhatsAppProvider, now, job.tenant_id ?? undefined, job.id);
     return;

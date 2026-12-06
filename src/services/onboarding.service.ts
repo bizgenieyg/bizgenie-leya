@@ -205,6 +205,13 @@ export class OnboardingService {
     invalidateTenantRouting(this.db, tenantId);
     if (tenantResult.error) databaseError("Could not activate tenant trial", tenantResult.error);
     if (sessionResult.error) databaseError("Could not complete onboarding", sessionResult.error);
+    // Z22: a new business goes on its sector map and gets the seven sector questions (after the launch ones).
+    try {
+      const { addSectorQuestions } = await import("./owner-interview.service.js");
+      await addSectorQuestions(this.db, tenantId);
+      const { scheduleSectorMap } = await import("./sector-map.service.js");
+      await scheduleSectorMap(this.db, tenantId);
+    } catch { console.warn("sector_onboarding_failed", { tenantId }); }
     return { tenantId, status: "trial", completedAt };
   }
 

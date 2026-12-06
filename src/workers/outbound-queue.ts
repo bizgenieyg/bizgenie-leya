@@ -14,7 +14,7 @@ import { replyId } from '../utils/assistant-text.js';
 import { senderKey } from '../utils/whatsapp-id.js';
 import { BEHAVIOR_DEFAULTS } from '../config/behavior.js';
 
-export type OutboundKind = 'reply' | 'owner_notice' | 'owner_answer_delivery' | 'summary' | 'reminder' | 'broadcast';
+export type OutboundKind = 'reply' | 'owner_notice' | 'owner_answer_delivery' | 'summary' | 'reminder' | 'broadcast' | 'followup';
 export interface OutboundRow {
   id: string; tenant_id: string; session: string; chat_id: string; text: string; kind: OutboundKind;
   priority: number; not_before: string; deadline_at: string | null; status: string;
@@ -30,7 +30,7 @@ const processors = new WeakMap<DatabaseClient, OutboundProcessor>();
 const liveDatabases = new Set<DatabaseClient>();
 
 export const outboundPriority = (kind: OutboundKind): number =>
-  kind === 'reply' || kind === 'owner_answer_delivery' ? 0 : kind === 'owner_notice' ? 1 : kind === 'broadcast' ? 3 : 2;
+  kind === 'reply' || kind === 'owner_answer_delivery' ? 0 : kind === 'owner_notice' ? 1 : kind === 'broadcast' || kind === 'followup' ? 3 : 2;
 
 export function randomBetween(min: number, max: number, random = Math.random): number {
   return min + (max - min) * random();

@@ -138,6 +138,22 @@ export const BEHAVIOR_DEFAULTS = {
     booking: ['service', 'when'], reschedule: ['when'], cancel: [], order: ['items', 'date'], estimate: ['task'], request: ['what'] } as Record<string, string[]>,
   /** Demo mode ("покажу на примере") closes after this many client turns. */
   demo_max_turns: 6,
+  // Z22 sector map. Operator: map size (0 = the deal-type template length + 30 %), weekly «Поняла так…» day (0 = Sunday) and hour.
+  sector_map_max_chars: 0,
+  sector_weekly_weekday: 0,
+  sector_weekly_hour: 10,
+  // Z22 follow-up. Operator: delay after the last message, the latest send, the window, Friday cutoff, limits.
+  followup_delay_hours: 24,
+  followup_max_delay_hours: 48,
+  followup_hours_start: '10:00',
+  followup_hours_end: '19:00',
+  followup_friday_cutoff: '13:00',
+  followup_daily_limit: 15,
+  followup_min_gap_minutes: 5,
+  followup_client_cooldown_days: 30,
+  // Owner: «Напоминать замолчавшим клиентам» (off by default) and the approved text ({ru,he,en}; empty — not approved yet).
+  followup_enabled: false,
+  followup_text: {} as Record<string, string>,
   /** Owner interview: questions on the first day, then per day. */
   owner_interview_first_batch: 12,
   owner_interview_daily_limit: 2,

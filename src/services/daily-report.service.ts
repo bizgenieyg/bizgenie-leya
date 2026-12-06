@@ -28,8 +28,8 @@ type Outcome = (typeof OUTCOMES)[number];
 const ICONS: Record<Outcome, string> = { request: '✅', lost: '❌', in_progress: '💬', info_only: 'ℹ️' };
 const REASONS = ['price', 'date', 'missing', 'silent', 'other'] as const;
 const LANGUAGE_NAMES: Record<string, string> = { he: 'иврит', ru: 'русский', en: 'английский' };
-const FINDING_KINDS = ['price_not_in_facts', 'term_not_in_facts', 'promise_for_owner', 'contradicts_facts', 'other'];
-export interface ReviewedDialog { id: string; summary: string; outcome: Outcome; reason: (typeof REASONS)[number] | null }
+const FINDING_KINDS = ['price_not_in_facts', 'term_not_in_facts', 'promise_for_owner', 'contradicts_facts', 'sector_map_conflict', 'other'];
+export interface ReviewedDialog { id: string; summary: string; outcome: Outcome; reason: (typeof REASONS)[number] | null; followup: boolean; topic: string | null }
 export interface Finding { id: string; kind: string; reply_excerpt: string; note: string }
 
 const localParts = (now: Date, zone: string) => Object.fromEntries(zonedDateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, zone)
@@ -56,7 +56,10 @@ export function parseReview(raw: string, ids: string[]): { ok: boolean; dialogs:
     const d = byId.get(id) ?? {};
     const outcome = OUTCOMES.includes(d.outcome as Outcome) ? d.outcome as Outcome : 'info_only';
     const reason = outcome === 'lost' ? (REASONS.includes(d.reason as never) ? d.reason as ReviewedDialog['reason'] : 'other') : null;
-    return { id, summary: typeof d.summary === 'string' ? d.summary.replace(/[<>{}]/g, '').slice(0, 120) : '—', outcome, reason };
+    // Z22: a follow-up candidate only for an unfinished dialog with a short clean topic (≤ 6 words).
+    const topic = typeof d.topic === 'string' ? d.topic.replace(/[<>{}\[\]]/g, '').trim() : '';
+    const followup = outcome === 'in_progress' && d.followup === true && !!topic && topic.length <= 80 && topic.split(/\s+/).length <= 6;
+    return { id, summary: typeof d.summary === 'string' ? d.summary.replace(/[<>{}]/g, '').slice(0, 120) : '—', outcome, reason, followup, topic: followup ? topic : null };
   });
   ok = ok && ids.length > 0 && ids.every(id => OUTCOMES.includes(byId.get(id)?.outcome as Outcome));
   const known = new Set(ids);
@@ -130,10 +133,13 @@ export async function runTenantDailyReport(db: DatabaseClient, tenantId: string,
     check((await done({ conversations: 0, sent_at: now.toISOString() })).error); return 'empty';
   }
   const facts = factsMarkdown(await activeFacts(db, tenantId), null);
+  const { activeInstructionFor } = await import('./instructions.service.js');
+  const map = await activeInstructionFor(db, tenantId, 'general').catch(() => null);
+  const mapBlock = map?.source === 'sector' ? `\n\nКАРТА СФЕРЫ:\n${map.text}` : '';
   const transcript = ids.map(id => `--- id: ${id}\n${dialogs.get(id)!.slice(-config.daily_report_dialog_messages).map(m => `${m.fromMe ? 'Ассистент' : 'Клиент'}: ${m.text}`).join('\n')}`).join('\n\n');
   const model = ai === undefined ? meterAI(db, tenantId, createAIProvider(), { purpose: 'daily_review' }) : ai;
   let raw = '';
-  try { raw = model ? (await model.generateReply({ systemPrompt: DAILY_REVIEW_PROMPT.replace('{language}', LANGUAGE_NAMES[config.owner_language] ?? config.owner_language), userMessage: `ФАКТЫ:\n${facts || '(нет)'}\n\nДИАЛОГИ:\n${transcript}`, generation: { maxOutputTokens: 8192 } })).text : ''; }
+  try { raw = model ? (await model.generateReply({ systemPrompt: DAILY_REVIEW_PROMPT.replace('{language}', LANGUAGE_NAMES[config.owner_language] ?? config.owner_language), userMessage: `ФАКТЫ:\n${facts || '(нет)'}${mapBlock}\n\nДИАЛОГИ:\n${transcript}`, generation: { maxOutputTokens: 8192 } })).text : ''; }
   catch { console.warn('daily_review_unavailable', { tenantId, attempt }); }
   const review = parseReview(raw, ids);
   // No model or no usable answer: nothing is sent as if it were the day's result — the next hour tries again.
@@ -153,7 +159,9 @@ export async function runTenantDailyReport(db: DatabaseClient, tenantId: string,
     return renderText(settings, 'owner.daily_report_line', language, { icon: ICONS[d.outcome], name, summary: d.summary, reason });
   });
   const date = zonedDateTimeFormat('ru', { day: '2-digit', month: '2-digit', year: 'numeric' }, 'UTC').format(new Date(`${due.reportDate}T12:00:00Z`));
-  const text = renderText(settings, 'owner.daily_report', language, { date, total: String(ids.length), request: String(counts.request), in_progress: String(counts.in_progress), lost: String(counts.lost), info: String(counts.info_only), lines: lines.join('\n') });
+  const { followupReportLine, planFollowups } = await import('./followup.service.js');
+  const followupLine = await followupReportLine(db, tenantId, settings, due.reportDate, zone);
+  const text = renderText(settings, 'owner.daily_report', language, { date, total: String(ids.length), request: String(counts.request), in_progress: String(counts.in_progress), lost: String(counts.lost), info: String(counts.info_only), lines: lines.join('\n') + (followupLine ? `\n\n${followupLine}` : '') });
   const { ownerChat, ownerChatAllowed } = await import('./owner-channels.service.js');
   const to = await ownerChat(db, provider, tenantId, session, settings, 'reports');
   if (!ownerChatAllowed(to)) { console.warn('daily_report_channel_unavailable', { tenantId }); return 'retry'; }
@@ -162,7 +170,8 @@ export async function runTenantDailyReport(db: DatabaseClient, tenantId: string,
   const namesOf = (id: string) => { const c = clientOf.get(id); return [c?.preferred_name, c?.name].filter((n): n is string => typeof n === 'string' && !!n.trim()); };
   if (review.findings.length) check((await db.from('quality_findings').insert(review.findings.map(f => ({ tenant_id: tenantId, conversation_id: f.id, report_date: due.reportDate, kind: f.kind,
     reply_excerpt: withoutPersonalData(f.reply_excerpt, namesOf(f.id)) || null, note: withoutPersonalData(f.note, namesOf(f.id)) || null })))).error);
-  check((await done({ conversations: ids.length, sent_at: new Date().toISOString() })).error);
+  check((await done({ conversations: ids.length, sent_at: new Date().toISOString(), dialogs: review.dialogs.map(d => ({ id: d.id, outcome: d.outcome, reason: d.reason, summary: d.summary, followup: d.followup, topic: d.topic })) })).error);
+  try { await planFollowups(db, tenantId, settings, review.dialogs.filter(d => d.followup), now); } catch { console.warn('followup_plan_failed', { tenantId }); }
   return 'sent';
   } catch (error) { console.error('daily_report_attempt_failed', { tenantId, attempt }); throw error; }
 }

@@ -16,6 +16,8 @@ import { allowedRecipient } from '../utils/incoming-policy.js';
 import { requiredTopics } from '../config/knowledge-topics.js';
 import { GAP_QUESTIONS, INTERVIEW_POSTPONE_WORDS, LAUNCH_TOPICS, QUESTION_TRANSLATE_PROMPT } from '../config/instructions.js';
 import { extractFacts, quoteInSource } from './fact-extraction.service.js';
+import { SECTOR_QUESTIONS, SECTOR_ANSWER_MAX_RULES, SECTOR_ANSWER_RULE_CHARS } from '../config/sector.js';
+import { insertProposal, confirmProposal } from './owner-rules.service.js';
 import { activeFacts, addOwnerFact, saveExtraction } from './business-facts.service.js';
 import { meterAI } from './metered-providers.js';
 import { reserveKnowledgeIndex } from './knowledge-index-rate-limit.js';
@@ -41,6 +43,8 @@ export const textLanguage = (text: string): Language | null => (['he', 'ru', 'en
  */
 export function questionText(q: { question: string; source?: string | null; topic: string | null; translations?: Record<string, string> | null }, language: Language): string | null {
   if (q.source === 'gap' && q.topic && GAP_QUESTIONS[q.topic]) return GAP_QUESTIONS[q.topic]![language];
+  const sector = q.source === 'sector_voice' ? /^sector-(\d)$/.exec(q.topic ?? '') : null;
+  if (sector && SECTOR_QUESTIONS[Number(sector[1])]) return SECTOR_QUESTIONS[Number(sector[1])]![language];
   const stored = q.translations?.[language];
   if (typeof stored === 'string' && stored.trim()) return stored;
   return textLanguage(q.question) === language ? q.question : null;
@@ -116,6 +120,18 @@ export async function syncGapQuestions(db: DatabaseClient, tenantId: string): Pr
     if (!inserted.error) added++;
   }
   return added;
+}
+
+/** Z22: the seven sector questions, once per business, after the launch questions (normal priority, queued later).
+ * New businesses get them when onboarding completes; existing ones only through sector-maps-backfill --questions. */
+export async function addSectorQuestions(db: DatabaseClient, tenantId: string): Promise<number> {
+  const settings = await loadOwnerSettings(db, tenantId);
+  const sector = await db.from('owner_questions').select('id').eq('tenant_id', tenantId).eq('source', 'sector_voice').limit(1);
+  check(sector.error, 'Owner questions unavailable');
+  if (sector.data?.length) return 0;
+  const rows = SECTOR_QUESTIONS.map((q, i) => ({ tenant_id: tenantId, question: q[lang(settings)], topic: `sector-${i}`, source: 'sector_voice', priority: 'normal' }));
+  check((await db.from('owner_questions').insert(rows)).error, 'Owner question save failed');
+  return rows.length;
 }
 
 export async function ensureInterviewJob(db: DatabaseClient, tenantId: string, at = new Date()): Promise<void> {
@@ -233,7 +249,7 @@ export interface AnswerDeps { taskAI?: AIProvider | null; embedder?: EmbeddingPr
  * otherwise the answer becomes owner facts (extraction, or the answer itself when nothing is extracted).
  */
 export async function answerOwnerQuestion(db: DatabaseClient, tenantId: string, question: OwnerQuestion, answer: string, via: 'whatsapp' | 'cabinet', deps: AnswerDeps = {}, now = new Date()):
-  Promise<{ status: 'postponed' | 'cabinet_only' | 'answered'; facts: string[] }> {
+  Promise<{ status: 'postponed' | 'cabinet_only' | 'answered'; facts: string[]; rules?: string[] }> {
   const settings = await loadOwnerSettings(db, tenantId), config = behavior(settings);
   if (isPostpone(answer)) {
     const count = question.postponed_count + 1;
@@ -260,9 +276,33 @@ export async function answerOwnerQuestion(db: DatabaseClient, tenantId: string, 
       facts = extraction.facts.map(f => f.text);
     } catch { console.warn('owner_interview_extraction_failed', { tenantId }); }
   }
+  // Z22: an answer to a sector question becomes up to SECTOR_ANSWER_MAX_RULES rules, saved at once; facts in it went above.
+  let rules: string[] = [];
+  if (question.source === 'sector_voice' && taskAI) {
+    try { rules = await saveSectorRules(db, tenantId, settings, taskAI, answer); } catch { console.warn('sector_rules_failed', { tenantId }); }
+  }
+  if (question.source === 'sector_voice') {
+    check((await db.from('owner_questions').update({ status: 'answered', answered_at: now.toISOString(), answer_source_id: sourceId }).eq('id', question.id)).error, 'Owner question update failed');
+    return { status: 'answered', facts, rules };
+  }
   if (!facts.length) facts = [(await addOwnerFact(db, tenantId, question.topic ?? 'other', answer.trim().slice(0, 500), embedder, { kind: 'owner_answer', title })).text];
   check((await db.from('owner_questions').update({ status: 'answered', answered_at: now.toISOString(), answer_source_id: sourceId }).eq('id', question.id)).error, 'Owner question update failed');
   return { status: 'answered', facts };
+}
+
+/** The model turns a sector answer into rules; each is saved through the same confirm as an owner's rule. */
+export async function saveSectorRules(db: DatabaseClient, tenantId: string, settings: OwnerSettings, ai: AIProvider, answer: string): Promise<string[]> {
+  const { sectorPrompt, parseJsonObject } = await import('./sector-map.service.js');
+  const raw = (await ai.generateReply({ systemPrompt: await sectorPrompt('answer-rules'), userMessage: answer.slice(0, 4000), generation: { maxOutputTokens: 1024 } })).text;
+  const list = parseJsonObject(raw)?.rules;
+  const rules = (Array.isArray(list) ? list : []).filter((r): r is string => typeof r === 'string' && r.trim().length > 0 && r.length <= SECTOR_ANSWER_RULE_CHARS && !/[<>{}\[\]]/.test(r))
+    .map(r => r.trim()).slice(0, SECTOR_ANSWER_MAX_RULES);
+  const saved: string[] = [];
+  for (const rule of rules) {
+    const p = await insertProposal(db, tenantId, { action: 'add', status: 'pending', source: 'whatsapp', rule_text: rule });
+    try { await confirmProposal(db, tenantId, settings, p, null); saved.push(rule); } catch { break; } // rules_full: stop
+  }
+  return saved;
 }
 
 /**
@@ -276,7 +316,9 @@ export async function handleInterviewReply(db: DatabaseClient, provider: WhatsAp
   const answer = quoted && (question as { bundle_position?: number | null }).bundle_position ? bundleAnswer(text).answer : text;
   const result = await answerOwnerQuestion(db, tenantId, question, answer.trim() || text, 'whatsapp', deps, now);
   const language = lang(settings);
-  const reply = result.status === 'answered' ? renderText(settings, 'owner.interview_recorded', language, { facts: result.facts.join('; ').slice(0, 900) }) : renderText(settings, 'owner.interview_postponed', language);
+  const reply = result.rules?.length ? renderText(settings, 'owner.sector_rules_saved', language, { rules: result.rules.join('; ').slice(0, 900) })
+    : result.status === 'answered' && !result.facts.length ? renderText(settings, 'owner.interview_recorded', language, { facts: answer.trim().slice(0, 300) })
+    : result.status === 'answered' ? renderText(settings, 'owner.interview_recorded', language, { facts: result.facts.join('; ').slice(0, 900) }) : renderText(settings, 'owner.interview_postponed', language);
   const out = await enqueueMessage(db, tenantId, provider, { session, chatId: replyChat ?? from, text: reply }, { kind: 'owner_notice', dedupeKey: `interview-reply:${question.id}:${now.getTime()}` });
   // A correction may quote "Записала": it points at the same question.
   if (out.id && result.status === 'answered') check((await db.from('owner_questions').update({ owner_message_ids: [...question.owner_message_ids, out.id] }).eq('id', question.id)).error, 'Owner question update failed');

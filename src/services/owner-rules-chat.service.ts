@@ -39,12 +39,27 @@ export async function answerProposal(db: DatabaseClient, tenantId: string, setti
     if (step.proposal) await attachMessage(db, step.proposal, id);
     return true;
   }
+  // Z22: «Текст напоминания: … Отправлять так?» — «да» approves the default, a text with {topic} replaces it.
+  if (proposal.action === 'followup_text') {
+    const { answerFollowupText } = await import('./followup-owner.service.js');
+    const reply = await answerFollowupText(db, tenantId, settings, proposal, text);
+    if (reply === null) return false;
+    const id = await send(reply.text, `rule:${proposal.id}:followup:${inboundId ?? Date.now()}`);
+    if (reply.keepOpen) await attachMessage(db, proposal, id);
+    return true;
+  }
   if (proposal.action === 'setting' || proposal.action === 'support') {
     if (isYes(text)) {
       let reply: string;
       try { reply = proposal.action === 'setting' ? await applySetting(db, tenantId, settings, proposal, deps.onRename) : deps.provider ? await submitSupport(db, deps.provider, tenantId, settings, proposal) : renderText(settings, 'owner.support_unavailable', lang(settings)); }
       catch { console.error('owner_chat_apply_failed', { tenantId, action: proposal.action }); reply = renderText(settings, proposal.action === 'setting' ? 'owner.setting_invalid' : 'owner.support_unavailable', lang(settings)); }
       await send(reply, `rule:${proposal.id}:applied:${inboundId ?? Date.now()}`); // a retry after a failure is a new reply
+      // Z22: reminders switched on and no approved text yet — the text with an example, «да» or own version.
+      if (proposal.action === 'setting' && proposal.payload?.key === 'followup_enabled' && proposal.payload?.value === true) {
+        const { offerFollowupText } = await import('./followup-owner.service.js');
+        const offer = await offerFollowupText(db, tenantId);
+        if (offer) await attachMessage(db, offer.proposal, await send(offer.text, `rule:${offer.proposal.id}:followup-offer`));
+      }
       return true;
     }
     if (isNo(text)) { await send(await declineSetting(db, settings, proposal), `rule:${proposal.id}:declined`); return true; }

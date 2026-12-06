@@ -13,7 +13,7 @@ export const HELP_WORDS: readonly string[] = ['что ты умеешь', 'чт�
 
 /** Settings the owner changes by a message (after «Было → станет. Сохранить? Да / Нет»). */
 export const CHAT_SETTINGS = ['quiet_hours', 'day_off', 'daily_report_enabled', 'daily_report_time', 'auto_resume_hours',
-  'polish_owner_answer', 'assistant_name', 'owner_language', 'auto_replies_paused'] as const;
+  'polish_owner_answer', 'assistant_name', 'owner_language', 'auto_replies_paused', 'followup_enabled'] as const;
 export type ChatSetting = (typeof CHAT_SETTINGS)[number];
 
 /** Settings only the cabinet changes → the «Настройки» section the reply links to (`?section=`). */
@@ -31,6 +31,7 @@ export const SETTING_LABELS: Record<ChatSetting | 'cabinet', Record<Lang, string
   assistant_name: { ru: 'Имя ассистента', he: 'שם העוזרת', en: 'Assistant name' },
   owner_language: { ru: 'Язык сообщений вам', he: 'שפת ההודעות אליך', en: 'Language of messages to you' },
   auto_replies_paused: { ru: 'Ответы клиентам', he: 'מענה ללקוחות', en: 'Replies to clients' },
+  followup_enabled: { ru: 'Напоминать замолчавшим клиентам', he: 'תזכורת ללקוחות ששתקו', en: 'Remind clients who went quiet' },
   cabinet: { ru: 'Настройки', he: 'הגדרות', en: 'Settings' },
 };
 export const SETTING_VALUE_WORDS: Record<'on' | 'off' | 'none' | 'paused' | 'running', Record<Lang, string>> = {

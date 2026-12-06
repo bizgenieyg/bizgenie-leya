@@ -45,7 +45,7 @@ export type InstructionAction =
   | { kind: 'request'; text: string; summary: string; card: string | null; request: { type: string; fields: Record<string, string> } }
   | { kind: 'ask_owner'; text: string; questions: string[] }
   | { kind: 'human'; text: string };
-export interface InstructionOutcome { action: InstructionAction; dataRequest: 'delete' | 'access' | null; demo: { key: string | null; turns: number }; offer: string | null; attempts: number; issues: string[] }
+export interface InstructionOutcome { noFollowup?: true; action: InstructionAction; dataRequest: 'delete' | 'access' | null; demo: { key: string | null; turns: number }; offer: string | null; attempts: number; issues: string[] }
 
 /** Language of the client's last message, as the prompt names it (ru names: the core is Russian). */
 const LANGUAGE_NAMES: Record<string, string> = { he: 'иврит', ru: 'русский', en: 'английский' };
@@ -176,5 +176,5 @@ export async function answerByInstruction(turn: InstructionTurn): Promise<Instru
 function finishOutcome(action: InstructionAction, parsed: ParsedReply, demo: { key: string | null; turns: number }): InstructionOutcome {
   const data = labelValue(parsed, 'DATA_REQUEST')?.toLowerCase();
   const offer = action.kind === 'reply' && hasLabel(parsed, 'OFFER') ? (labelValue(parsed, 'OFFER') ?? 'предложение') : null;
-  return { action, dataRequest: data === 'delete' || data === 'access' ? data : null, demo, offer, attempts: 1, issues: [] };
+  return { action, dataRequest: data === 'delete' || data === 'access' ? data : null, demo, offer, attempts: 1, issues: [], ...(hasLabel(parsed, 'NO_FOLLOWUP') ? { noFollowup: true as const } : {}) };
 }

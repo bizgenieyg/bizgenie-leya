@@ -23,7 +23,7 @@ import { DEFAULT_TIME_ZONE, intlTimeZone } from '../config/time-zones.js';
 const check = (error: unknown, message: string) => { if (error) throw new Error(message); };
 export type Rule = { id: string; number: number; text: string };
 export type Source = 'cabinet' | 'whatsapp';
-export type Proposal = { id: string; action: 'add' | 'edit' | 'remove' | 'fact' | 'fact_rule' | 'setting' | 'support' | 'choice'; rule_number: number | null; rule_text: string | null; fact_text: string | null;
+export type Proposal = { id: string; action: 'add' | 'edit' | 'remove' | 'fact' | 'fact_rule' | 'setting' | 'support' | 'choice' | 'followup_text'; rule_number: number | null; rule_text: string | null; fact_text: string | null;
   fact_topic: string | null; status: string; details_question: string | null; source: Source; message_ids: string[]; created_at: string; payload?: Record<string, unknown> | null };
 export type Understanding = { kind: OwnerMessageKind; number: number | null; rule: string | null; fact: string | null; factTopic: string | null;
   conflict: { reason: string; alternative: string } | null; needsDetails: string | null; answer: string | null;

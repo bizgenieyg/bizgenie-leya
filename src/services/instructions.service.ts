@@ -24,9 +24,20 @@ export async function activeBusinessInstruction(db: DatabaseClient, tenantId: st
  * Z6: the instruction a tenant answers by — its own active business instruction, else the active template of its
  * deal type, else the 'general' template. Null when none is published (the tenant keeps the legacy path).
  */
-export async function activeInstructionFor(db: DatabaseClient, tenantId: string, template: TemplateKey): Promise<{ text: string; source: 'business' | 'template'; template: TemplateKey | null } | null> {
+/** Z22: the active map of a sector; null when the sector has none yet. */
+export async function activeSectorMap(db: DatabaseClient, sectorKey: string): Promise<string | null> {
+  const r = await db.from('assistant_instructions').select('content').eq('kind', 'sector').eq('sector_key', sectorKey).eq('status', 'active').maybeSingle();
+  check(r.error, 'Sector map unavailable');
+  return typeof r.data?.content === 'string' ? r.data.content : null;
+}
+/** Z6 + Z22: own instruction → the map of the business's sector (replaces the template) → template of the deal type → general. */
+export async function activeInstructionFor(db: DatabaseClient, tenantId: string, template: TemplateKey): Promise<{ text: string; source: 'business' | 'sector' | 'template'; template: TemplateKey | null; sectorKey?: string } | null> {
   const own = await activeBusinessInstruction(db, tenantId);
   if (own) return { text: own, source: 'business', template: null };
+  const tenant = await db.from('tenants').select('sector_key').eq('id', tenantId).maybeSingle();
+  check(tenant.error, 'Tenant sector unavailable');
+  const sectorKey = typeof tenant.data?.sector_key === 'string' ? tenant.data.sector_key : null;
+  if (sectorKey) { const map = await activeSectorMap(db, sectorKey); if (map) return { text: map, source: 'sector', template: null, sectorKey }; }
   for (const key of template === 'general' ? ['general' as const] : [template, 'general' as const]) {
     const r = await db.from('assistant_instructions').select('content').eq('kind', 'template').eq('template_key', key).eq('status', 'active').maybeSingle();
     check(r.error, 'Template unavailable');

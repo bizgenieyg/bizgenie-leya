@@ -39,7 +39,7 @@ async function main() {
   const file = loadInstructionScenarios(readFileSync(`${DIR}/scenarios.yaml`, 'utf8'));
   // Z8: the assistant name the owner set (empty in the cabinet → «Лея» in the core).
   const assistantName = arg('assistant-name') ?? 'Лея';
-  const tenants = (arg('tenant') ?? 'all') === 'all' ? Object.keys(TENANTS) : [arg('tenant')!];
+  const tenants = (arg('tenant') ?? 'all') === 'all' ? Object.keys(TENANTS) : arg('tenant')!.split(',').filter(t => TENANTS[t]);
   if (process.argv.includes('--check')) {
     for (const t of tenants) {
       const spec = TENANTS[t]; if (!spec) throw new Error(`Unknown tenant ${t}`);
@@ -94,7 +94,35 @@ async function main() {
       const tenantSpec = file.tenants[t]!;
       // Z16: showing another business is the right of the demo tenant only (BizGenie — the one with demo texts).
       if (tenantSpec.demo?.length) await pg.query("insert into system_config(key,value) values('demo_tenant',to_jsonb($1::text)) on conflict(key) do update set value=excluded.value", [tenantId]);
-      if (tenantSpec.template) {
+      // Z22 --source=template|sector: the tenant without its own instruction — on the deal-type template of its
+      // sector, or on the sector map (built once by the task model, kept in evals/instructions/sector/maps/<tenant>.md).
+      const source = arg('source');
+      if (source === 'template' || source === 'sector') {
+        const { templateForSector } = await import('../config/instruction-templates.js');
+        const key = (tenantSpec.template as TemplateKey | undefined) ?? templateForSector(spec.sector);
+        const target = { kind: 'template' as const, templateKey: key };
+        await uploadInstruction(db, target, readFileSync(`${DIR}/templates/${key}.md`, 'utf8'));
+        await activateInstruction(db, target, 1);
+        if (source === 'sector') {
+          const mapFile = `${DIR}/sector/maps/${t}.md`;
+          let map = existsSync(mapFile) ? readFileSync(mapFile, 'utf8') : '';
+          let sectorKey = map ? /^<!-- sector_key: ([a-z][a-z0-9-]+) -->/.exec(map)?.[1] ?? t : '';
+          if (!map) {
+            const { runSectorMap } = await import('../services/sector-map.service.js');
+            if (await runSectorMap(db, tenantId, null, factsAI) !== 'done') throw new Error(`sector map for ${t} was not built`);
+            const row = await pg.query<{ sector_key: string; content: string }>("select t.sector_key, i.content from tenants t join assistant_instructions i on i.sector_key=t.sector_key and i.kind='sector' and i.status='active' where t.id=$1", [tenantId]);
+            sectorKey = row.rows[0]!.sector_key; map = row.rows[0]!.content;
+            mkdirSync(`${DIR}/sector/maps`, { recursive: true });
+            writeFileSync(mapFile, `<!-- sector_key: ${sectorKey} -->\n${map}`);
+          } else {
+            map = map.replace(/^<!-- sector_key: [^>]+ -->\n/, '');
+            await pg.query("insert into sector_maps(sector_key,names) values($1,'{}') on conflict do nothing", [sectorKey]);
+            await pg.query("insert into assistant_instructions(kind,sector_key,version,content,status,created_by) values('sector',$1,1,$2,'active','eval')", [sectorKey, map]);
+            await pg.query('update tenants set sector_key=$2 where id=$1', [tenantId, sectorKey]);
+          }
+          console.log(`${t}: sector map ${sectorKey}, ${map.length} chars`);
+        }
+      } else if (tenantSpec.template) {
         // Published like the operator does (instructions:publish --template); the tenant has none of its own.
         const target = { kind: 'template' as const, templateKey: tenantSpec.template as TemplateKey };
         await uploadInstruction(db, target, readFileSync(instructionPath(tenantSpec), 'utf8'));

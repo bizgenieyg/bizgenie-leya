@@ -265,6 +265,7 @@ export async function processCustomerMessage(input: PipelineInput): Promise<Pipe
         ...(!before.key && done.demo.key ? ['DEMO_START'] : []), ...(before.key && !done.demo.key && done.demo.turns === 0 ? ['DEMO_END'] : []),
         ...(done.offer ? ['OFFER'] : []), ...(done.dataRequest ? ['DATA_REQUEST'] : []),
         ...(done.action.kind === 'request' ? ['REQUEST'] : done.action.kind === 'ask_owner' ? ['ASK_OWNER'] : done.action.kind === 'human' ? ['HUMAN'] : []),
+        ...(done.noFollowup ? ['NO_FOLLOWUP'] : []),
       ];
       const traced = (value: PipelineResult): PipelineResult => ({ ...value, labels: effective, ...(done.action.kind === 'request' ? { request: done.action.request } : {}) });
       return agentContext.run({ agent: 'INSTRUCTION' }, async () => {
@@ -273,6 +274,11 @@ export async function processCustomerMessage(input: PipelineInput): Promise<Pipe
         if (done.dataRequest) {
           const action = renderText(settings, `owner.data_request_${done.dataRequest}`, config.owner_language);
           await sink.notifyOwner(renderText(settings, 'owner.data_request', config.owner_language, { name: clientFirstName() ?? client.name ?? '', phone: client.phone ?? '', action }), `data-request:${usageKey}`);
+        }
+        // Z22: the refusal flag and the outcome of a follow-up touch (real clients only).
+        if (sink.mode === 'whatsapp' && client.id) {
+          const { recordClientTurn } = await import('./followup.service.js');
+          await recordClientTurn(db, tenantId, client.id, effective.filter((l): l is string => !!l), now).catch(() => console.warn('followup_outcome_failed', { tenantId }));
         }
         const a = done.action;
         if (a.kind === 'silent') return finish(traced(result(null, 'paused')));

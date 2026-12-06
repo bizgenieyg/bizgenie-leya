@@ -92,7 +92,7 @@ test('Z12: the moment block — date, name, open questions or «нет откр�
 test('Z12: the daily review — every dialog once, unknown values safe; the report time and day', async () => {
   const { parseReview, reportDue } = await import('./daily-report.service.js');
   const r = parseReview('```json\n{"dialogs":[{"id":"a","summary":"хочет абонемент","outcome":"lost","reason":"price"},{"id":"x","outcome":"request"}],"findings":[{"id":"a","kind":"price_not_in_facts","reply_excerpt":"стоит 900 ₪"},{"id":"zz","kind":"other"}]}\n```', ['a', 'b']);
-  assert.deepEqual(r.dialogs, [{ id: 'a', summary: 'хочет абонемент', outcome: 'lost', reason: 'price' }, { id: 'b', summary: '—', outcome: 'info_only', reason: null }]);
+  assert.deepEqual(r.dialogs, [{ id: 'a', summary: 'хочет абонемент', outcome: 'lost', reason: 'price', followup: false, topic: null }, { id: 'b', summary: '—', outcome: 'info_only', reason: null, followup: false, topic: null }]);
   assert.deepEqual(r.findings.map(f => f.id), ['a']);
   assert.equal(r.ok, false, 'a dialog without an outcome — the review is not the day result');
   assert.equal(parseReview('not json', ['a']).dialogs[0]!.outcome, 'info_only');

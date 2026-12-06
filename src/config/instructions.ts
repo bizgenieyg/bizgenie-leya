@@ -60,10 +60,12 @@ export const OWNER_FORWARD_NO_FOLLOW_UP = 'пустая строка "".';
 /** Z12 (as chef-bot dailyReport.js) + the operator's control: one call per tenant over yesterday's dialogs. */
 export const DAILY_REVIEW_PROMPT = `Ты разбираешь вчерашние диалоги WhatsApp-ассистента малого бизнеса с клиентами. Ниже — Факты бизнеса и диалоги (у каждого id).
 Верни строго JSON:
-{"dialogs": [{"id": "<id диалога>", "summary": "суть обращения в 5–10 словах, без имён и телефонов", "outcome": "request" | "lost" | "in_progress" | "info_only", "reason": "price" | "date" | "missing" | "silent" | "other" | null}],
- "findings": [{"id": "<id диалога>", "kind": "price_not_in_facts" | "term_not_in_facts" | "promise_for_owner" | "contradicts_facts" | "other", "reply_excerpt": "отрывок ответа ассистента до 200 знаков, без имён и телефонов", "note": "что не так, коротко"}]}
+{"dialogs": [{"id": "<id диалога>", "summary": "суть обращения в 5–10 словах, без имён и телефонов", "outcome": "request" | "lost" | "in_progress" | "info_only", "reason": "price" | "date" | "missing" | "silent" | "other" | null, "followup": true | false, "topic": "тема вопроса клиента до 6 слов на языке клиента" | null}],
+ "findings": [{"id": "<id диалога>", "kind": "price_not_in_facts" | "term_not_in_facts" | "promise_for_owner" | "contradicts_facts" | "sector_map_conflict" | "other", "reply_excerpt": "отрывок ответа ассистента до 200 знаков, без имён и телефонов", "note": "что не так, коротко"}]}
 - outcome: request — клиент оставил заявку; lost — клиент ушёл или отказался (reason: price — дорого, date — не подошла дата, missing — нет нужного, silent — ушёл молча, other — другое); in_progress — разговор не закончен; info_only — клиент только узнал информацию.
 - findings — только сомнительные ответы АССИСТЕНТА: цена или срок, которых нет в Фактах; обещание от имени владельца (время, скидка, результат); противоречие Фактам. Нет таких — пустой список.
+- followup: true — только для in_progress, если клиент сам написал с вопросом по делу, последнее сообщение — от ассистента, а клиент замолчал или сказал «подумаю» / «позже»; иначе false. topic — только при followup: true, иначе null.
+- sector_map_conflict — ответ ассистента, где правило из КАРТЫ СФЕРЫ (если она дана) расходится с Фактами бизнеса.
 - По каждому диалогу из списка — ровно одна запись в dialogs.
 - summary пиши на языке: {language} (отчёт читает владелец); note — по-русски (для оператора).`;
 

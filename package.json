@@ -18,7 +18,8 @@
     "eval:instructions": "npm run build && node dist/scripts/eval-instructions.js",
     "instructions:publish": "npm run build && node dist/scripts/instructions-publish.js",
     "knowledge:extract-check": "npm run build && node dist/scripts/knowledge-extract-check.js",
-    "knowledge:audit": "npm run build && node dist/scripts/knowledge-audit.js"
+    "knowledge:audit": "npm run build && node dist/scripts/knowledge-audit.js",
+    "sector-maps:backfill": "npm run build && node dist/scripts/sector-maps-backfill.js"
   },
   "engines": {
     "node": ">=20"

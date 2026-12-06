@@ -100,6 +100,17 @@ export function validateRuntimePatch(input:Record<string,unknown>) {
   else if(key==='knowledge_unit_max_chars')behaviorPatch[key]=integer(key,value,200,20000);
   else if(key==='knowledge_similarity_floor'){if(typeof value!=='number'||value<0||value>1)throw new HttpError(400,'Invalid knowledge threshold');behaviorPatch[key]=value;}
   else if(key==='semantic_repeat_threshold'){if(typeof value!=='number'||value<0.5||value>1)throw new HttpError(400,'Invalid repeat threshold');behaviorPatch[key]=value;}
+  else if(key==='sector_map_max_chars')behaviorPatch[key]=integer(key,value,0,50000);
+  else if(key==='sector_weekly_weekday')behaviorPatch[key]=integer(key,value,0,6);
+  else if(key==='sector_weekly_hour')behaviorPatch[key]=integer(key,value,0,23);
+  else if(key==='followup_delay_hours')behaviorPatch[key]=integer(key,value,1,168);
+  else if(key==='followup_max_delay_hours')behaviorPatch[key]=integer(key,value,1,336);
+  else if(['followup_hours_start','followup_hours_end','followup_friday_cutoff'].includes(key)){if(!time(value))throw new HttpError(400,`Invalid setting: ${key}`);behaviorPatch[key]=value;}
+  else if(key==='followup_daily_limit')behaviorPatch[key]=integer(key,value,0,500);
+  else if(key==='followup_min_gap_minutes')behaviorPatch[key]=integer(key,value,0,1440);
+  else if(key==='followup_client_cooldown_days')behaviorPatch[key]=integer(key,value,1,365);
+  else if(key==='followup_enabled'){if(typeof value!=='boolean')throw new HttpError(400,'Invalid setting: followup_enabled');behaviorPatch[key]=value;}
+  else if(key==='followup_text'){if(!value||typeof value!=='object'||Array.isArray(value)||Object.entries(value).some(([l,t])=>!['ru','he','en'].includes(l)||typeof t!=='string'||t.length>500||/[<>]/.test(t)||(t.match(/\{[^}]*\}/g)??[]).some(x=>!['{topic}','{assistant_name}','{business_name}'].includes(x))||(t.trim()!==''&&!t.includes('{topic}'))))throw new HttpError(400,'Invalid setting: followup_text');behaviorPatch[key]=Object.fromEntries(Object.entries(value).filter(([,t])=>String(t).trim()).map(([l,t])=>[l,String(t).trim()]));}
   else if(key==='repeat_window')behaviorPatch[key]=integer(key,value,1,10);
   else if(key==='request_offer_turns')behaviorPatch[key]=integer(key,value,1,10);
   else if(key==='cta_min_gap_turns')behaviorPatch[key]=integer(key,value,1,20);
@@ -243,6 +254,7 @@ export async function saveRuntimeSettings(db:DatabaseClient,tenantId:string,inpu
  if(result.error)throw new Error('Settings save failed');
  invalidateOwnerSettings(db,tenantId);
  if(Object.keys(tenant).length)invalidateTenantRouting(db,tenantId);
+ if('business_sector' in tenant){const {scheduleSectorMap}=await import('./sector-map.service.js');await scheduleSectorMap(db,tenantId).catch(()=>console.warn('sector_map_schedule_failed',{tenantId}));}
  if(quiet||['summary_frequency','summary_time','summary_weekday','time_zone'].some(key=>key in runtimeInput)){
   const {rescheduleOwnerSummary}=await import('./owner-summary.service.js');
   await rescheduleOwnerSummary(db,tenantId,await loadOwnerSettings(db,tenantId));
