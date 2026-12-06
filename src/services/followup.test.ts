@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { allowedAt, followupSlot, followupText, type Calendar } from './followup.service.js';
 import { parseReview } from './daily-report.service.js';
-import { validMapText, parseJsonObject } from './sector-map.service.js';
+import { validMapText, parseJsonObject, lostTemplateLines } from './sector-map.service.js';
 import { weeklyDue } from './weekly-proposal.service.js';
 import type { OwnerSettings } from './owner-settings.service.js';
 
@@ -73,6 +73,9 @@ test('sector map text: three sections, no facts; JSON from a fenced answer', () 
   assert.equal(validMapText(`${ok}\n- отмена не позже чем за 24 часа`, 5000, 'шаблон: за 24 часа'), true, 'a rule kept from the template');
   assert.equal(validMapText(`${ok}\n- не обещай 100% результат`, 5000), true, '«100 %» is a promise word, not a fact');
   assert.equal(validMapText(`${ok}\n- скидка 10%`, 5000), false, 'a discount is a fact');
+  const template = 'Вступление.\n### Продажа\n- Адрес один — не спрашивай.\n### Поддержка\n### Общее';
+  assert.deepEqual(lostTemplateLines(`${template}\n- Для этой сферы: клиенты — невесты.`, template), [], 'additions only');
+  assert.deepEqual(lostTemplateLines(template.replace('- Адрес один — не спрашивай.', '- Спроси район.'), template), ['- Адрес один — не спрашивай.'], 'a template rule rewritten');
   assert.deepEqual(parseJsonObject('```json\n{"rules": ["a"]}\n```'), { rules: ['a'] });
 });
 

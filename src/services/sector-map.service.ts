@@ -43,6 +43,12 @@ export function mapProblem(text: string, maxChars: number, base = ''): string | 
   const allowed = new Set([...base.matchAll(FACT)].map(m => m[0].toLowerCase()));
   return [...text.matchAll(FACT)].some(m => !allowed.has(m[0].toLowerCase())) ? 'fact' : null;
 }
+/** Lines of the template the map lost (a new map keeps the template verbatim and only adds; whitespace-normalised). */
+export function lostTemplateLines(text: string, template: string): string[] {
+  const norm = (l: string) => l.replace(/\s+/g, ' ').trim();
+  const have = new Set(text.split('\n').map(norm));
+  return template.split('\n').map(norm).filter(l => l && !have.has(l));
+}
 export const validMapText = (text: string, maxChars: number, base = ''): boolean => mapProblem(text, maxChars, base) === null;
 
 type MapRow = { sector_key: string; names: Record<string, string>; description: string | null; template_key: string | null; notice_message_ids: string[] };
@@ -94,15 +100,15 @@ export async function runSectorMap(db: DatabaseClient, tenantId: string, provide
     const templateKey = templateForSector(sector), template = await templateText(db, templateKey);
     if (!template) { console.warn('sector_map_no_template', { tenantId }); return 'retry'; }
     const settings = await loadOwnerSettings(db, tenantId), limit = maxChars(behavior(settings).sector_map_max_chars, template);
-    // The model is asked for 85 % of the limit (it overshoots); a rejected draft gets one more try with the reason.
+    // The map is the template verbatim + sector additions within the limit; a rejected draft gets one more try with the reason.
     let text = '', problem: string | null = 'empty';
     const base = `СФЕРА: ${match.names.ru} — ${match.description}\n\nШАБЛОН:\n${template}`;
     for (let attempt = 0; attempt < 2 && problem; attempt++) {
-      const feedback = attempt && problem ? `\n\nПРЕДЫДУЩИЙ ВАРИАНТ ОТКЛОНЁН: ${problem === 'too_long' ? `длиннее ${limit} символов — сократи` : problem === 'fact' ? 'в нём цифры цен или сроков — убери их' : 'нет разделов «### Продажа», «### Поддержка», «### Общее»'}.` : '';
-      try { text = (await model.generateReply({ systemPrompt: (await sectorPrompt('map')).replace('{max_chars}', String(Math.floor(limit * 0.85))), userMessage: base + feedback, generation: { maxOutputTokens: 8192 } })).text.trim(); }
+      const feedback = attempt && problem ? `\n\nПРЕДЫДУЩИЙ ВАРИАНТ ОТКЛОНЁН: ${problem === 'too_long' ? `длиннее ${limit} символов — шаблон оставь целиком, сократи только дописанное до ${Math.max(0, limit - template.length)} символов` : problem === 'fact' ? 'в нём цифры цен или сроков — убери их' : problem === 'template_changed' ? `строки шаблона изменены или удалены — скопируй шаблон дословно, только дописывай; потеряно, например: «${lostTemplateLines(text, template)[0]!.slice(0, 200)}»` : 'нет разделов «### Продажа», «### Поддержка», «### Общее»'}.` : '';
+      try { text = (await model.generateReply({ systemPrompt: (await sectorPrompt('map')).replace('{max_chars}', String(limit)).replace('{extra_chars}', String(Math.max(0, Math.floor((limit - template.length) * 0.9)))), userMessage: base + feedback, generation: { maxOutputTokens: 8192 } })).text.trim(); }
       catch { console.warn('sector_map_unavailable', { tenantId }); return 'retry'; }
-      problem = mapProblem(text, limit, template);
-      if (problem) console.warn('sector_map_invalid', { tenantId, problem, chars: text.length, limit, tokens: [...text.matchAll(FACT)].map(m => m[0]).slice(0, 5) });
+      problem = mapProblem(text, limit, template) ?? (lostTemplateLines(text, template).length ? 'template_changed' : null);
+      if (problem) console.warn('sector_map_invalid', { tenantId, problem, chars: text.length, limit, lost: problem === 'template_changed' ? lostTemplateLines(text, template).length : 0, tokens: [...text.matchAll(FACT)].map(m => m[0]).slice(0, 5) });
     }
     if (problem) return 'retry';
     const inserted = await db.from('sector_maps').insert({ sector_key: match.key, names: match.names, description: match.description || null, template_key: templateKey });

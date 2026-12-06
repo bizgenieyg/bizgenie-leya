@@ -14,7 +14,9 @@ process.env.SUPABASE_URL = 'https://database.invalid';
 process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-only';
 
 const scripted = (answers: string[], prompts: string[] = []): AIProvider => ({ async generateReply(input) { prompts.push(input.systemPrompt ?? ''); return { text: answers.shift() ?? '' }; } }) as AIProvider;
-const MAP = 'Ты — ассистент {business_name}.\n### Продажа\n- клиенты: женщины 30+\n- до цены спроси зону и опыт\n### Поддержка\n- после процедуры — уход из Фактов\n### Общее\n- цены только из Фактов\n- не ставь диагнозов [[ASK_OWNER: вопрос]]';
+const TEMPLATE = `Шаблон записи.\n### Продажа\n${'- правило продажи\n'.repeat(20)}### Поддержка\n- …\n### Общее\n- …`;
+// A map keeps every template line and only adds what is specific to the sector.
+const MAP = `${TEMPLATE}\n- Для этой сферы: клиенты — женщины 30+; не ставь диагнозов [[ASK_OWNER: вопрос]]`;
 
 async function fixture() {
   const pg = await createTestDatabase();
@@ -24,7 +26,7 @@ async function fixture() {
     await pg.query('select ensure_tenant_usage_limits($1)', [id]);
     return id;
   };
-  await pg.query("insert into assistant_instructions(kind,template_key,version,content,status) values('template','service_booking',1,$1,'active'),('template','general',1,'Общий шаблон.\n### Продажа\n### Поддержка\n### Общее','active')", [`Шаблон записи.\n### Продажа\n${'- правило продажи\n'.repeat(20)}### Поддержка\n- …\n### Общее\n- …`]);
+  await pg.query("insert into assistant_instructions(kind,template_key,version,content,status) values('template','service_booking',1,$1,'active'),('template','general',1,'Общий шаблон.\n### Продажа\n### Поддержка\n### Общее','active')", [TEMPLATE]);
   return { pg, db, tenant };
 }
 
@@ -35,7 +37,7 @@ test('sector map: built once in the background, shared by the same sector in ano
     const prompts: string[] = [];
     const ai = scripted([JSON.stringify({ key: 'cosmetology', existing: false, names: { ru: 'Косметология', he: 'קוסמטיקה', en: 'Cosmetology' }, description: 'уход за лицом и инъекции' }), MAP], prompts);
     assert.equal(await runSectorMap(f.db, ira, null, ai), 'done');
-    assert.match(prompts[1]!, /Не длиннее \d+ символов/, 'the map prompt gets the size limit');
+    assert.match(prompts[1]!, /не длиннее \d+ символов/, 'the map prompt gets the size limit');
     const active = await activeInstructionFor(f.db, ira, 'service_booking');
     assert.equal(active?.source, 'sector'); assert.equal(active?.sectorKey, 'cosmetology'); assert.equal(active?.text, MAP);
     // The same sector written in Hebrew: the existing key, no second map, no map call.
