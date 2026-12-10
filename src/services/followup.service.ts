@@ -161,7 +161,7 @@ async function sendOne(db: DatabaseClient, provider: WhatsAppProvider, f: Planne
   if (reason) { check((await skip(reason)).error, 'Follow-up update failed'); return; }
   // Calendar again at send time (a day off or a blocked date may have been added); limits of the business.
   const calendar = await tenantCalendar(db, f.tenant_id, settings);
-  const { gapUntil, overLimit } = await tenantPace(db, f.tenant_id, f.id, config, now, true);
+  const { gapUntil, overLimit } = await tenantPace(db, f.tenant_id, null, config, now, true);
   if (overLimit || gapUntil > now || !allowedAt(now, calendar)) {
     const from = overLimit ? new Date(now.getTime() + 3_600_000) : gapUntil > now ? gapUntil : now;
     const slot = followupSlot(new Date(f.episode_last_message_at), from, config.followup_delay_hours, config.followup_max_delay_hours, calendar);
@@ -192,16 +192,26 @@ async function sendOne(db: DatabaseClient, provider: WhatsAppProvider, f: Planne
 }
 
 /**
- * The business's pace: the gap after the last delivered touch and the daily limit. `withQueued` — queued touches count
- * towards the limit too (planning); at the provider call only delivered ones count, the touch itself is queued.
+ * The business's pace by the outbox (the source of truth for delivery, even when a «sent» mark was lost): the gap after
+ * the last delivered touch and the daily limit. `withQueued` — touches waiting in the outbox count towards the limit too.
  */
-async function tenantPace(db: DatabaseClient, tenantId: string, ownId: string, config: ReturnType<typeof behavior>, now: Date, withQueued: boolean): Promise<{ gapUntil: Date; overLimit: boolean }> {
+async function tenantPace(db: DatabaseClient, tenantId: string, ownOutboundId: string | null, config: ReturnType<typeof behavior>, now: Date, withQueued: boolean): Promise<{ gapUntil: Date; overLimit: boolean }> {
   const dayStart = new Date(now.getTime() - 86_400_000).toISOString();
-  const sent = await db.from('followups').select('sent_at').eq('tenant_id', tenantId).eq('status', 'sent').neq('id', ownId).gte('sent_at', dayStart).order('sent_at', { ascending: false });check(sent.error, 'Follow-ups unavailable');
+  let sentQuery = db.from('outbound_messages').select('sent_at').eq('tenant_id', tenantId).eq('kind', 'followup').eq('status', 'sent').gte('sent_at', dayStart);
+  if (ownOutboundId) sentQuery = sentQuery.neq('id', ownOutboundId);
+  const sent = await sentQuery.order('sent_at', { ascending: false });check(sent.error, 'Outbox unavailable');
   let count = sent.data?.length ?? 0;
-  if (withQueued) { const q = await db.from('followups').select('id').eq('tenant_id', tenantId).eq('status', 'queued').neq('id', ownId);check(q.error, 'Follow-ups unavailable'); count += q.data?.length ?? 0; }
+  if (withQueued) { const q = await db.from('outbound_messages').select('id').eq('tenant_id', tenantId).eq('kind', 'followup').in('status', ['pending', 'sending']);check(q.error, 'Outbox unavailable'); count += q.data?.length ?? 0; }
   const lastSent = sent.data?.[0]?.sent_at ? new Date(String(sent.data[0].sent_at)) : null;
   return { gapUntil: lastSent ? new Date(lastSent.getTime() + config.followup_min_gap_minutes * 60_000) : now, overLimit: count >= config.followup_daily_limit };
+}
+
+/** The outbox gave up on a touch (failed, expired, cancelled): it was not delivered — skipped, its record removed from the dialog. */
+export async function markFollowupNotSent(db: DatabaseClient, outbound: { id: string; tenant_id: string; dedupe_key?: string | null }, reason = 'send_failed'): Promise<void> {
+  const id = String(outbound.dedupe_key ?? '').startsWith('followup:') ? String(outbound.dedupe_key).slice('followup:'.length) : null;
+  if (!id) return;
+  check((await db.from('followups').update({ status: 'skipped', skip_reason: reason, sent_at: null }).eq('tenant_id', outbound.tenant_id).eq('id', id).in('status', ['planned', 'queued'])).error, 'Follow-up update failed');
+  check((await db.from('messages').delete().eq('tenant_id', outbound.tenant_id).eq('outbound_message_id', outbound.id)).error, 'Message delete failed');
 }
 
 /** The provider confirmed the send: only now the touch is «sent», at the moment of delivery. */
@@ -226,7 +236,7 @@ export async function followupStillAllowed(db: DatabaseClient, outbound: { id: s
   const reason = (await skipReason(db, f, settings, now, outbound.id)) ?? (allowedAt(now, await tenantCalendar(db, f.tenant_id, settings)) ? null : 'no_slot');
   if (!reason) {
     // The gap and the daily limit again, by delivered touches: after a restart several queued touches must not go at once.
-    const { gapUntil, overLimit } = await tenantPace(db, f.tenant_id, f.id, behavior(settings), now, false);
+    const { gapUntil, overLimit } = await tenantPace(db, f.tenant_id, outbound.id, behavior(settings), now, false);
     if (overLimit) return new Date(now.getTime() + 3_600_000);
     return gapUntil > now ? gapUntil : true;
   }
@@ -235,12 +245,13 @@ export async function followupStillAllowed(db: DatabaseClient, outbound: { id: s
   return false;
 }
 
-/** The outbox sent a touch but marking it «sent» failed: the delivery time is taken from the outbox row. */
+/** A touch whose «sent»/«not sent» mark was lost: the outbox row decides (delivered — its time; given up — skipped). */
 async function reconcileQueued(db: DatabaseClient): Promise<void> {
   const queued = await db.from('followups').select('id,tenant_id,outbound_message_id').eq('status', 'queued').not('outbound_message_id', 'is', null).limit(500);check(queued.error, 'Follow-ups unavailable');
   for (const f of queued.data ?? []) {
     const out = await db.from('outbound_messages').select('id,status,sent_at').eq('id', String(f.outbound_message_id)).maybeSingle();check(out.error, 'Outbox unavailable');
-    if (out.data?.status === 'sent' && out.data.sent_at) await markFollowupSent(db, { id: String(out.data.id), tenant_id: String(f.tenant_id), dedupe_key: `followup:${f.id}` }, new Date(String(out.data.sent_at)));
+    if (['failed', 'expired', 'cancelled'].includes(String(out.data?.status ?? '')) || !out.data) await markFollowupNotSent(db, { id: String(f.outbound_message_id), tenant_id: String(f.tenant_id), dedupe_key: `followup:${f.id}` });
+    else if (out.data.status === 'sent' && out.data.sent_at) await markFollowupSent(db, { id: String(out.data.id), tenant_id: String(f.tenant_id), dedupe_key: `followup:${f.id}` }, new Date(String(out.data.sent_at)));
   }
 }
 

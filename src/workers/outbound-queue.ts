@@ -316,6 +316,7 @@ export class OutboundProcessor {
       else {
         await logSystemEvent(this.db, { tenantId: row.tenant_id, level: 'error', event: 'outbound_send_failed', details: { outboundId: row.id } });
         if (row.kind === 'owner_answer_delivery') await this.ownerAnswerOutcome(row, 'failed');
+        if (row.kind === 'followup') await this.followupNotSent(row);
       }
     }
   }
@@ -325,9 +326,14 @@ export class OutboundProcessor {
       await onOwnerAnswerDeliveryOutcome(this.db, this.provider, row, outcome);
     } catch { console.error('owner_answer_outcome_failed', { tenantId: row.tenant_id }); }
   }
+  private async followupNotSent(row: OutboundRow, reason = 'send_failed'): Promise<void> {
+    try { const { markFollowupNotSent } = await import('../services/followup.service.js'); await markFollowupNotSent(this.db, row as OutboundRow & { dedupe_key?: string | null }, reason); }
+    catch { console.error('followup_mark_not_sent_failed', { tenantId: row.tenant_id }); }
+  }
   private async expire(row: OutboundRow): Promise<void> {
     const result = await this.db.from('outbound_messages').update({ status: 'expired', started_at: null }).eq('id', row.id);
     if (result.error) throw new Error('Outbound expiry failed');
+    if (row.kind === 'followup') await this.followupNotSent(row, 'expired');
     if (row.kind === 'owner_answer_delivery') await this.ownerAnswerOutcome(row, 'failed');
     if (!row.deadline_at || row.kind === 'owner_notice') return;
     const settings = await loadOwnerSettings(this.db, row.tenant_id);
