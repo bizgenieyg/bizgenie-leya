@@ -114,9 +114,11 @@ export async function skipReason(db: DatabaseClient, f: Planned, settings: Owner
   const noCalendar = ['42P01', 'PGRST205'].includes(String((booking.error as { code?: string } | null)?.code ?? ''));
   if (!noCalendar) check(booking.error, 'Bookings unavailable');
   if (booking.data?.length) return 'booked';
-  // One touch per client per cooldown.
-  const recent = await db.from('followups').select('id').eq('tenant_id', f.tenant_id).eq('client_id', f.client_id).in('status', ['sent', 'queued']).neq('id', f.id).gte('created_at', new Date(now.getTime() - config.followup_client_cooldown_days * 86_400_000).toISOString()).limit(1);check(recent.error, 'Follow-ups unavailable');
-  if (recent.data?.length) return 'cooldown';
+  // One touch per client per cooldown, counted from the delivery; a touch still in the outbox counts too.
+  const sentSince = new Date(now.getTime() - config.followup_client_cooldown_days * 86_400_000).toISOString();
+  const delivered = await db.from('followups').select('id').eq('tenant_id', f.tenant_id).eq('client_id', f.client_id).eq('status', 'sent').neq('id', f.id).gte('sent_at', sentSince).limit(1);check(delivered.error, 'Follow-ups unavailable');
+  const inOutbox = await db.from('followups').select('id').eq('tenant_id', f.tenant_id).eq('client_id', f.client_id).eq('status', 'queued').neq('id', f.id).limit(1);check(inOutbox.error, 'Follow-ups unavailable');
+  if (delivered.data?.length || inOutbox.data?.length) return 'cooldown';
   if (now.getTime() > new Date(f.episode_last_message_at).getTime() + config.followup_max_delay_hours * 3_600_000) return 'too_late';
   return null;
 }
@@ -145,6 +147,7 @@ export async function runFollowups(db: DatabaseClient, providerFor: () => WhatsA
   for (const f of (due.data ?? []) as Planned[]) {
     try { await sendOne(db, providerFor(), f, now); } catch { console.error('followup_send_failed', { tenantId: f.tenant_id, followupId: f.id }); }
   }
+  await reconcileQueued(db);
   await closeOutcomes(db, now);
   const next = await db.from('followups').select('scheduled_for').eq('status', 'planned').order('scheduled_for').limit(1);check(next.error, 'Follow-ups unavailable');
   const at = next.data?.[0]?.scheduled_for;
@@ -230,6 +233,15 @@ export async function followupStillAllowed(db: DatabaseClient, outbound: { id: s
   check((await db.from('followups').update({ status: 'skipped', skip_reason: reason, sent_at: null }).eq('id', f.id).in('status', ['planned', 'queued'])).error, 'Follow-up update failed');
   check((await db.from('messages').delete().eq('tenant_id', f.tenant_id).eq('outbound_message_id', outbound.id)).error, 'Message delete failed');
   return false;
+}
+
+/** The outbox sent a touch but marking it «sent» failed: the delivery time is taken from the outbox row. */
+async function reconcileQueued(db: DatabaseClient): Promise<void> {
+  const queued = await db.from('followups').select('id,tenant_id,outbound_message_id').eq('status', 'queued').not('outbound_message_id', 'is', null).limit(500);check(queued.error, 'Follow-ups unavailable');
+  for (const f of queued.data ?? []) {
+    const out = await db.from('outbound_messages').select('id,status,sent_at').eq('id', String(f.outbound_message_id)).maybeSingle();check(out.error, 'Outbox unavailable');
+    if (out.data?.status === 'sent' && out.data.sent_at) await markFollowupSent(db, { id: String(out.data.id), tenant_id: String(f.tenant_id), dedupe_key: `followup:${f.id}` }, new Date(String(out.data.sent_at)));
+  }
 }
 
 /** Touches with no answer after followup_max_delay_hours get 'no_reply'. */

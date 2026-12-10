@@ -170,6 +170,8 @@ export async function editSectorMap(db: DatabaseClient, provider: WhatsAppProvid
   const map = await db.from('sector_maps').select('names,template_key').eq('sector_key', key).maybeSingle();check(map.error, 'Sector map unavailable');
   if (!model || typeof current.data?.content !== 'string' || !map.data) return 'failed';
   const settings = await loadOwnerSettings(db, platformTenant);
+  // The service-call limits of the platform business: spent — no model call.
+  if (!(await reserveKnowledgeIndex(platformTenant, behavior(settings).knowledge_indexing_hourly_limit, behavior(settings).knowledge_indexing_daily_limit)).allowed) return 'failed';
   const template = await templateText(db, (map.data.template_key ?? 'general') as TemplateKey) ?? current.data.content;
   const limit = maxChars(behavior(settings).sector_map_max_chars, template);
   let v: Record<string, unknown> | null = null;

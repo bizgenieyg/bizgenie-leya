@@ -4,6 +4,7 @@ import { createTestDatabase, pgliteDatabaseClient } from './test-support/pglite-
 import { runSectorMap } from './sector-map.service.js';
 import { activeInstructionFor } from './instructions.service.js';
 import { planFollowups, recordClientTurn, skipReason, followupStillAllowed, runFollowups } from './followup.service.js';
+import { editSectorMap } from './sector-map.service.js';
 import { settleAllOutboundQueues } from '../workers/outbound-queue.js';
 import type { WhatsAppProvider } from '../providers/whatsapp/whatsapp-provider.interface.js';
 import { saveSectorRules, addSectorQuestions, questionText, answerOwnerQuestion, type OwnerQuestion } from './owner-interview.service.js';
@@ -328,5 +329,48 @@ test('service limit spent: the sector map and a sector answer do not call the mo
     const q = (await f.pg.query("select * from owner_questions where tenant_id=$1 and topic='sector-2'", [t])).rows[0] as unknown as OwnerQuestion;
     assert.equal((await answerOwnerQuestion(f.db, t, q, 'ответ', 'whatsapp', { taskAI: counting, embedder: null })).status, 'failed');
     assert.equal(calls, 0, 'no model call while the service limit is spent');
+  } finally { await f.pg.close(); }
+});
+
+test('operator edit of a sector map: a spent service limit stops the model call', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('маникюр');
+    await saveRuntimeSettings(f.db, t, { knowledge_indexing_hourly_limit: 1 });
+    invalidateOwnerSettings(f.db, t);
+    await f.pg.query("insert into sector_maps(sector_key,names,template_key) values('nails','{\"ru\":\"Маникюр\"}','service_booking')");
+    await f.pg.query("insert into assistant_instructions(kind,sector_key,version,content,status) values('sector','nails',1,$1,'active')", [MAP]);
+    const { reserveKnowledgeIndex } = await import('./knowledge-index-rate-limit.js');
+    assert.equal((await reserveKnowledgeIndex(t, 1, 100)).allowed, true);
+    let calls = 0;
+    const counting = { async generateReply() { calls++; return { text: JSON.stringify({ text: MAP, change: 'x' }) }; } } as AIProvider;
+    assert.equal(await editSectorMap(f.db, {} as WhatsAppProvider, t, 'nails', 'добавь про аллергию', counting), 'failed');
+    assert.equal(calls, 0);
+  } finally { await f.pg.close(); }
+});
+
+test('follow-up bookkeeping: a delivered touch left «queued» is fixed from the outbox; the cooldown counts from delivery', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('маникюр');
+    await saveRuntimeSettings(f.db, t, { followup_enabled: true, followup_text: { ru: 'Напомню про {topic}' } });
+    invalidateOwnerSettings(f.db, t);
+    const client = ((await f.db.from('clients').insert({ tenant_id: t, phone: '972500000401', whatsapp_jid: '972500000401@c.us' }).select('id').single()).data as { id: string }).id;
+    const conv = (await f.pg.query<{ id: string }>('insert into conversations(tenant_id,client_id) values($1,$2) returning id', [t, client])).rows[0]!.id;
+    const now = new Date();
+    const day = (n: number) => new Date(now.getTime() - n * 86_400_000).toISOString();
+    // Planned 40 days ago, delivered 10 days ago; the «sent» mark was lost.
+    const old = (await f.pg.query<{ id: string }>("insert into followups(tenant_id,conversation_id,client_id,topic,episode_last_message_at,scheduled_for,status,created_at) values($1,$2,$3,'гель-лак',$4,$4,'queued',$4) returning id", [t, conv, client, day(40)])).rows[0]!.id;
+    const out = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority,sent_at) values($1,'s1','972500000401@c.us','Напомню','followup',$2,'sent',3,$3) returning id", [t, `followup:${old}`, day(10)])).rows[0]!.id;
+    await f.pg.query('update followups set outbound_message_id=$2 where id=$1', [old, out]);
+    await runFollowups(f.db, () => ({}) as WhatsAppProvider, now);
+    const row = (await f.pg.query<{ status: string; sent_at: Date }>('select status,sent_at from followups where id=$1', [old])).rows[0]!;
+    assert.equal(row.status, 'sent');
+    assert.equal(row.sent_at.toISOString(), day(10));
+    // A new touch for the same client: 10 days after the delivery (cooldown 30) — not allowed, though planned 40 days ago.
+    const next = { id: '00000000-0000-0000-0000-000000000001', tenant_id: t, conversation_id: conv, client_id: client, topic: 'гель-лак', episode_last_message_at: day(1), scheduled_for: now.toISOString() };
+    const out2 = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority) values($1,'s1','x@c.us','ответ','reply',gen_random_uuid()::text,'sent',0) returning id", [t])).rows[0]!.id;
+    await f.pg.query("insert into messages(tenant_id,conversation_id,from_me,body,created_at,outbound_message_id) values($1,$2,true,'120 ₪',$3,$4)", [t, conv, day(1), out2]);
+    assert.equal(await skipReason(f.db, next, await loadOwnerSettings(f.db, t), now), 'cooldown');
   } finally { await f.pg.close(); }
 });
