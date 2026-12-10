@@ -50,7 +50,8 @@ create table if not exists public.followups (
   -- the last message of the episode the touch belongs to: one touch per episode
   episode_last_message_at timestamptz not null,
   scheduled_for timestamptz not null,
-  status text not null default 'planned' check (status in ('planned', 'sent', 'skipped')),
+  -- queued: in the outbox, not delivered yet; sent: the provider confirmed the send (sent_at = that moment)
+  status text not null default 'planned' check (status in ('planned', 'queued', 'sent', 'skipped')),
   skip_reason text check (skip_reason is null or length(skip_reason) <= 60),
   sent_at timestamptz,
   outbound_message_id uuid,

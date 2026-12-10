@@ -1,3 +1,4 @@
+import { reserveKnowledgeIndex } from './knowledge-index-rate-limit.js';
 import type { DatabaseClient } from '../db/supabase.js';
 import type { AIProvider } from '../providers/ai/ai-provider.interface.js';
 import type { WhatsAppProvider } from '../providers/whatsapp/whatsapp-provider.interface.js';
@@ -60,6 +61,8 @@ export async function runTenantWeekly(db: DatabaseClient, tenantId: string, sess
   if (!lost.length) { await empty(); return 'nothing'; }
   const model = ai === undefined ? meterAI(db, tenantId, createTaskAIProvider(), { purpose: 'weekly_proposal', billable_message: false }) : ai;
   if (!model) return 'skipped';
+  // The service-call limits of the business: spent — no model call this time.
+  if (!(await reserveKnowledgeIndex(tenantId, config.knowledge_indexing_hourly_limit, config.knowledge_indexing_daily_limit, now)).allowed) return 'skipped';
   const { sectorPrompt, parseJsonObject } = await import('./sector-map.service.js');
   let rule = '';
   try {

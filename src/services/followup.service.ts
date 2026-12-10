@@ -115,7 +115,7 @@ export async function skipReason(db: DatabaseClient, f: Planned, settings: Owner
   if (!noCalendar) check(booking.error, 'Bookings unavailable');
   if (booking.data?.length) return 'booked';
   // One touch per client per cooldown.
-  const recent = await db.from('followups').select('id').eq('tenant_id', f.tenant_id).eq('client_id', f.client_id).eq('status', 'sent').neq('id', f.id).gte('sent_at', new Date(now.getTime() - config.followup_client_cooldown_days * 86_400_000).toISOString()).limit(1);check(recent.error, 'Follow-ups unavailable');
+  const recent = await db.from('followups').select('id').eq('tenant_id', f.tenant_id).eq('client_id', f.client_id).in('status', ['sent', 'queued']).neq('id', f.id).gte('created_at', new Date(now.getTime() - config.followup_client_cooldown_days * 86_400_000).toISOString()).limit(1);check(recent.error, 'Follow-ups unavailable');
   if (recent.data?.length) return 'cooldown';
   if (now.getTime() > new Date(f.episode_last_message_at).getTime() + config.followup_max_delay_hours * 3_600_000) return 'too_late';
   return null;
@@ -158,11 +158,7 @@ async function sendOne(db: DatabaseClient, provider: WhatsAppProvider, f: Planne
   if (reason) { check((await skip(reason)).error, 'Follow-up update failed'); return; }
   // Calendar again at send time (a day off or a blocked date may have been added); limits of the business.
   const calendar = await tenantCalendar(db, f.tenant_id, settings);
-  const dayStart = new Date(now.getTime() - 86_400_000).toISOString();
-  const sent = await db.from('followups').select('sent_at').eq('tenant_id', f.tenant_id).eq('status', 'sent').gte('sent_at', dayStart).order('sent_at', { ascending: false });check(sent.error, 'Follow-ups unavailable');
-  const lastSent = sent.data?.[0]?.sent_at ? new Date(String(sent.data[0].sent_at)) : null;
-  const gapUntil = lastSent ? new Date(lastSent.getTime() + config.followup_min_gap_minutes * 60_000) : now;
-  const overLimit = (sent.data?.length ?? 0) >= config.followup_daily_limit;
+  const { gapUntil, overLimit } = await tenantPace(db, f.tenant_id, f.id, config, now, true);
   if (overLimit || gapUntil > now || !allowedAt(now, calendar)) {
     const from = overLimit ? new Date(now.getTime() + 3_600_000) : gapUntil > now ? gapUntil : now;
     const slot = followupSlot(new Date(f.episode_last_message_at), from, config.followup_delay_hours, config.followup_max_delay_hours, calendar);
@@ -186,26 +182,52 @@ async function sendOne(db: DatabaseClient, provider: WhatsAppProvider, f: Planne
   // The outbox checks every ban again right before the send (followupStillAllowed).
   const { enqueueMessage } = await import('../workers/outbound-queue.js');
   const queued = await enqueueMessage(db, f.tenant_id, provider, { session: String(session.data.session_name), chatId: c.whatsapp_jid, text }, { kind: 'followup', dedupeKey: `followup:${f.id}` });
-  const claimed = await db.from('followups').update({ status: 'sent', sent_at: now.toISOString(), outbound_message_id: queued.id }).eq('id', f.id).eq('status', 'planned').select('id');check(claimed.error, 'Follow-up update failed');
+  // «queued», not «sent»: a touch is sent only when the provider confirms it (markFollowupSent).
+  const claimed = await db.from('followups').update({ status: 'queued', outbound_message_id: queued.id }).eq('id', f.id).eq('status', 'planned').select('id');check(claimed.error, 'Follow-up update failed');
   if (!claimed.data?.length) return;
   check((await db.from('messages').insert({ conversation_id: f.conversation_id, tenant_id: f.tenant_id, from_me: true, body: text, msg_type: 'text', outbound_message_id: queued.id })).error, 'Message save failed');
 }
 
 /**
- * The outbox, right before the provider call: every ban again (the client may have written or refused, the owner may
+ * The business's pace: the gap after the last delivered touch and the daily limit. `withQueued` — queued touches count
+ * towards the limit too (planning); at the provider call only delivered ones count, the touch itself is queued.
+ */
+async function tenantPace(db: DatabaseClient, tenantId: string, ownId: string, config: ReturnType<typeof behavior>, now: Date, withQueued: boolean): Promise<{ gapUntil: Date; overLimit: boolean }> {
+  const dayStart = new Date(now.getTime() - 86_400_000).toISOString();
+  const sent = await db.from('followups').select('sent_at').eq('tenant_id', tenantId).eq('status', 'sent').neq('id', ownId).gte('sent_at', dayStart).order('sent_at', { ascending: false });check(sent.error, 'Follow-ups unavailable');
+  let count = sent.data?.length ?? 0;
+  if (withQueued) { const q = await db.from('followups').select('id').eq('tenant_id', tenantId).eq('status', 'queued').neq('id', ownId);check(q.error, 'Follow-ups unavailable'); count += q.data?.length ?? 0; }
+  const lastSent = sent.data?.[0]?.sent_at ? new Date(String(sent.data[0].sent_at)) : null;
+  return { gapUntil: lastSent ? new Date(lastSent.getTime() + config.followup_min_gap_minutes * 60_000) : now, overLimit: count >= config.followup_daily_limit };
+}
+
+/** The provider confirmed the send: only now the touch is «sent», at the moment of delivery. */
+export async function markFollowupSent(db: DatabaseClient, outbound: { id: string; tenant_id: string; dedupe_key?: string | null }, at = new Date()): Promise<void> {
+  const id = String(outbound.dedupe_key ?? '').startsWith('followup:') ? String(outbound.dedupe_key).slice('followup:'.length) : null;
+  if (!id) return;
+  check((await db.from('followups').update({ status: 'sent', sent_at: at.toISOString(), outbound_message_id: outbound.id }).eq('tenant_id', outbound.tenant_id).eq('id', id).in('status', ['planned', 'queued'])).error, 'Follow-up update failed');
+}
+
+/**
+ * The outbox, right before the provider call: every ban again, and the pace (a Date — not yet, try at that moment) (the client may have written or refused, the owner may
  * have paused, a day off may have been added since the touch was queued). Not allowed — the touch is skipped with the
  * reason and its unsent record is removed from the dialog.
  */
-export async function followupStillAllowed(db: DatabaseClient, outbound: { id: string; tenant_id: string; dedupe_key?: string | null }, now = new Date()): Promise<boolean> {
+export async function followupStillAllowed(db: DatabaseClient, outbound: { id: string; tenant_id: string; dedupe_key?: string | null }, now = new Date()): Promise<boolean | Date> {
   const id = String(outbound.dedupe_key ?? '').startsWith('followup:') ? String(outbound.dedupe_key).slice('followup:'.length) : null;
   if (!id) return false;
   const row = await db.from('followups').select('id,tenant_id,conversation_id,client_id,topic,episode_last_message_at,scheduled_for,status').eq('tenant_id', outbound.tenant_id).eq('id', id).maybeSingle();check(row.error, 'Follow-ups unavailable');
   const f = row.data as (Planned & { status: string }) | null;
-  if (!f || !['planned', 'sent'].includes(f.status)) return false;
+  if (!f || !['planned', 'queued'].includes(f.status)) return false;
   const settings = await loadOwnerSettings(db, f.tenant_id);
   const reason = (await skipReason(db, f, settings, now, outbound.id)) ?? (allowedAt(now, await tenantCalendar(db, f.tenant_id, settings)) ? null : 'no_slot');
-  if (!reason) return true;
-  check((await db.from('followups').update({ status: 'skipped', skip_reason: reason, sent_at: null }).eq('id', f.id).in('status', ['planned', 'sent'])).error, 'Follow-up update failed');
+  if (!reason) {
+    // The gap and the daily limit again, by delivered touches: after a restart several queued touches must not go at once.
+    const { gapUntil, overLimit } = await tenantPace(db, f.tenant_id, f.id, behavior(settings), now, false);
+    if (overLimit) return new Date(now.getTime() + 3_600_000);
+    return gapUntil > now ? gapUntil : true;
+  }
+  check((await db.from('followups').update({ status: 'skipped', skip_reason: reason, sent_at: null }).eq('id', f.id).in('status', ['planned', 'queued'])).error, 'Follow-up update failed');
   check((await db.from('messages').delete().eq('tenant_id', f.tenant_id).eq('outbound_message_id', outbound.id)).error, 'Message delete failed');
   return false;
 }

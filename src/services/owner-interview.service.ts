@@ -260,12 +260,13 @@ export async function answerOwnerQuestion(db: DatabaseClient, tenantId: string, 
   const taskAI = meterAI(db, tenantId, deps.taskAI === undefined ? createTaskAIProvider() : deps.taskAI, { purpose: 'owner_interview', billable_message: false });
   // Z22: an answer to a sector question becomes up to SECTOR_ANSWER_MAX_RULES rules, saved at once. They could not be
   // saved (no model, a failure) — the question stays open and nothing else is written: the owner is told to try later.
+  // The service limit first: when it is spent, no model call at all.
+  const reservation = await reserveKnowledgeIndex(tenantId, config.knowledge_indexing_hourly_limit, config.knowledge_indexing_daily_limit, now);
   let rules: string[] = [];
   if (question.source === 'sector_voice') {
-    try { if (!taskAI) throw new Error('no model'); rules = await saveSectorRules(db, tenantId, settings, taskAI, answer); }
+    try { if (!taskAI || !reservation.allowed) throw new Error('no model'); rules = await saveSectorRules(db, tenantId, settings, taskAI, answer); }
     catch { console.warn('sector_rules_failed', { tenantId }); return { status: 'failed', facts: [] }; }
   }
-  const reservation = await reserveKnowledgeIndex(tenantId, config.knowledge_indexing_hourly_limit, config.knowledge_indexing_daily_limit, now);
   const title = `${via === 'whatsapp' ? 'Ответ владельца в WhatsApp' : 'Ответ владельца в кабинете'}, ${now.toISOString().slice(0, 10)}`;
   const text = `Вопрос: ${question.question}\nОтвет: ${answer.trim()}`.slice(0, 20_000);
   const source = await db.from('knowledge_sources').insert({ tenant_id: tenantId, kind: 'owner_answer', title, original_text: text, status: 'ready' }).select('id').single();
@@ -302,8 +303,15 @@ export async function saveSectorRules(db: DatabaseClient, tenantId: string, sett
   const saved: string[] = [];
   for (const rule of rules) {
     const p = await insertProposal(db, tenantId, { action: 'add', status: 'pending', source: 'whatsapp', rule_text: rule });
-    try { await confirmProposal(db, tenantId, settings, p, null); saved.push(rule); } catch { break; } // rules_full: stop
+    try { await confirmProposal(db, tenantId, settings, p, null); saved.push(rule); }
+    catch (error) {
+      // The rules are full: stop, what is saved stays. Any other failure (a database error) is not «answered».
+      if ((error as { details?: { code?: string } })?.details?.code === 'rules_full' || String((error as Error)?.message).includes('rules_full')) break;
+      throw error;
+    }
   }
+  // The model gave rules but none could be saved: the answer is not recorded, the question stays open.
+  if (rules.length && !saved.length) throw new Error('Sector rules not saved');
   return saved;
 }
 

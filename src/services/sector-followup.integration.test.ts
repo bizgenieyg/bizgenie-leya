@@ -14,6 +14,7 @@ import type { AIProvider } from '../providers/ai/ai-provider.interface.js';
 process.env.GEMINI_API_KEY = '';
 process.env.SUPABASE_URL = 'https://database.invalid';
 process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-only';
+process.env.KNOWLEDGE_LIMIT_STATE_DIR = `/tmp/leya-sector-test-${process.pid}-${Date.now()}`;
 
 const scripted = (answers: string[], prompts: string[] = []): AIProvider => ({ async generateReply(input) { prompts.push(input.systemPrompt ?? ''); return { text: answers.shift() ?? '' }; } }) as AIProvider;
 const TEMPLATE = `Шаблон записи.\n### Продажа\n${'- правило продажи\n'.repeat(20)}### Поддержка\n- …\n### Общее\n- …`;
@@ -88,6 +89,21 @@ test('sector question: rules that could not be saved leave the question open and
     const q = (await f.pg.query("select * from owner_questions where tenant_id=$1 and topic='sector-0'", [t])).rows[0] as unknown as OwnerQuestion;
     const down = { async generateReply(): Promise<never> { throw new Error('down'); } } as AIProvider;
     const result = await answerOwnerQuestion(f.db, t, q, 'Клиентки боятся аллергии', 'whatsapp', { taskAI: down, embedder: null });
+    assert.equal(result.status, 'failed');
+    assert.equal((await f.pg.query<{ status: string }>('select status from owner_questions where id=$1', [q.id])).rows[0]!.status, 'open');
+    assert.equal((await f.pg.query('select 1 from knowledge_sources where tenant_id=$1', [t])).rows.length, 0);
+  } finally { await f.pg.close(); }
+});
+
+test('sector question: a database error while saving the rules is not «answered» with zero rules', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('маникюр');
+    await addSectorQuestions(f.db, t);
+    const q = (await f.pg.query("select * from owner_questions where tenant_id=$1 and topic='sector-1'", [t])).rows[0] as unknown as OwnerQuestion;
+    await f.pg.query('alter function confirm_owner_rule_proposal rename to confirm_owner_rule_proposal_off');
+    const ai = scripted(['{"rules":["Перед гель-лаком спрашивать про аллергию"]}']);
+    const result = await answerOwnerQuestion(f.db, t, q, 'Спрашивайте про аллергию', 'whatsapp', { taskAI: ai, embedder: null });
     assert.equal(result.status, 'failed');
     assert.equal((await f.pg.query<{ status: string }>('select status from owner_questions where id=$1', [q.id])).rows[0]!.status, 'open');
     assert.equal((await f.pg.query('select 1 from knowledge_sources where tenant_id=$1', [t])).rows.length, 0);
@@ -206,12 +222,12 @@ test('follow-up send: the outbox row first, then «sent»; every ban is checked 
     // Queued (the touch already «sent»): before the provider call the client refused — the touch is skipped, its record removed.
     const queue = async (id: string) => {
       const q = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority) values($1,'s1','972500000201@c.us','Напомню про гель-лак','followup',$2,'sending',3) returning id", [t, `followup:${id}`])).rows[0]!.id;
-      await f.pg.query("update followups set status='sent',sent_at=$2,outbound_message_id=$3 where id=$1", [id, now.toISOString(), q]);
+      await f.pg.query("update followups set status='queued',outbound_message_id=$2 where id=$1", [id, q]);
       await f.pg.query("insert into messages(tenant_id,conversation_id,from_me,body,created_at,outbound_message_id) values($1,$2,true,'Напомню про гель-лак','2026-12-07T13:00:00Z',$3)", [t, conv, q]);
       return { id: q, tenant_id: t, dedupe_key: `followup:${id}` };
     };
     const first = await queue(id1);
-    assert.equal(await followupStillAllowed(f.db, first, now), true, 'its own record and its own «sent» do not stop it');
+    assert.equal(await followupStillAllowed(f.db, first, now), true, 'its own record and its own «queued» do not stop it');
     await f.pg.query('update clients set no_followup_at=now() where id=$1', [client]);
     assert.equal(await followupStillAllowed(f.db, first, now), false);
     assert.deepEqual((await f.pg.query('select status,skip_reason,sent_at from followups where id=$1', [id1])).rows[0], { status: 'skipped', skip_reason: 'refused', sent_at: null });
@@ -222,7 +238,7 @@ test('follow-up send: the outbox row first, then «sent»; every ban is checked 
     // Through the outbox: the client wrote after the touch was queued — it is not sent and the outbox row is cancelled.
     const id2 = await plan();
     await f.pg.query("insert into messages(tenant_id,conversation_id,from_me,body,created_at) values($1,$2,false,'уже записалась','2026-12-07T13:00:01Z')", [t, conv]);
-    await f.pg.query("update followups set status='sent',sent_at=$2 where id=$1", [id2, now.toISOString()]);
+    await f.pg.query("update followups set status='queued' where id=$1", [id2]);
     const { enqueueMessage } = await import('../workers/outbound-queue.js');
     await enqueueMessage(f.db, t, provider, { session: 's1', chatId: '972500000201@c.us', text: 'Напомню про гель-лак' }, { kind: 'followup', dedupeKey: `followup:${id2}` });
     await settleAllOutboundQueues();
@@ -248,5 +264,69 @@ test('follow-up offer: the owner sees the default text with an example filled in
     const read = await readRuntimeSettings(f.db, t) as unknown as { followup_text_defaults: Record<string, string>; followup_example: { assistant_name: string; business_name: string; topic: Record<string, string> } };
     assert.match(read.followup_text_defaults.ru!, /\{topic\}/);
     assert.deepEqual([read.followup_example.assistant_name, read.followup_example.business_name, read.followup_example.topic.he], ['Лея', 'Ноготки', 'תור לשבוע הבא']);
+  } finally { await f.pg.close(); }
+});
+
+test('follow-up after an outbox restart: two queued touches keep the gap; «sent» only after the provider confirms', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('маникюр');
+    await saveRuntimeSettings(f.db, t, { followup_enabled: true, followup_text: { ru: 'Напомню про {topic}' } });
+    invalidateOwnerSettings(f.db, t);
+    await f.pg.query("insert into whatsapp_instances(tenant_id,session_name,waha_url) values($1,'s1','http://waha.test')", [t]);
+    const sent: Array<{ text: string; at: number }> = [];
+    const statusAtSend: string[] = [];
+    const provider = { async sendMessage(input: { text: string }) {
+      statusAtSend.push(...(await f.pg.query<{ status: string }>("select status from followups order by created_at")).rows.map(r => r.status));
+      sent.push({ text: input.text, at: Date.now() }); return { id: `w${sent.length}` }; } } as unknown as WhatsAppProvider;
+    const now = new Date();
+    const ids: string[] = [];
+    for (const n of [1, 2]) {
+      const client = ((await f.db.from('clients').insert({ tenant_id: t, phone: `97250000030${n}`, whatsapp_jid: `97250000030${n}@c.us` }).select('id').single()).data as { id: string }).id;
+      const conv = (await f.pg.query<{ id: string }>('insert into conversations(tenant_id,client_id) values($1,$2) returning id', [t, client])).rows[0]!.id;
+      const last = new Date(now.getTime() - 20 * 3_600_000).toISOString();
+      const out = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority) values($1,'s1','x@c.us','ответ','reply',gen_random_uuid()::text,'sent',0) returning id", [t])).rows[0]!.id;
+      await f.pg.query('insert into messages(tenant_id,conversation_id,from_me,body,created_at,outbound_message_id) values($1,$2,true,$3,$4,$5)', [t, conv, '120 ₪', last, out]);
+      const id = (await f.pg.query<{ id: string }>("insert into followups(tenant_id,conversation_id,client_id,topic,episode_last_message_at,scheduled_for,status) values($1,$2,$3,'гель-лак',$4,$4,'queued') returning id", [t, conv, client, last])).rows[0]!.id;
+      // Both were queued before the restart: their outbox rows are due now.
+      await f.pg.query("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority,not_before) values($1,$2,$3,'Напомню про гель-лак','followup',$4,'pending',3,now())", [t, 's1', `97250000030${n}@c.us`, `followup:${id}`]);
+      ids.push(id);
+    }
+    const { startOutboundQueue, stopOutboundQueue } = await import('../workers/outbound-queue.js');
+    const { allowedAt, tenantCalendar } = await import('./followup.service.js');
+    // The calendar window is not part of this test: allow any hour.
+    await saveRuntimeSettings(f.db, t, { followup_hours_start: '00:00', followup_hours_end: '23:59', followup_friday_cutoff: '23:59' });
+    invalidateOwnerSettings(f.db, t);
+    await f.pg.query("insert into system_config(key,value) values('followup_blocked_dates','[]'::jsonb) on conflict (key) do update set value='[]'::jsonb").catch(() => undefined);
+    // Saturday / Friday evening in the business zone: no touches at all, nothing to compare.
+    if (!allowedAt(new Date(), await tenantCalendar(f.db, t, await loadOwnerSettings(f.db, t)))) return;
+    startOutboundQueue(f.db, provider);
+    await settleAllOutboundQueues();
+    await stopOutboundQueue(f.db);
+    assert.equal(sent.length, 1, 'one touch now, the other waits for the gap');
+    assert.ok(!statusAtSend.includes('sent'), 'nothing is «sent» before the provider call');
+    const rows = (await f.pg.query<{ status: string; sent_at: Date | null }>('select status,sent_at from followups order by status')).rows;
+    assert.deepEqual(rows.map(r => r.status).sort(), ['queued', 'sent']);
+    const waiting = (await f.pg.query<{ not_before: Date; status: string }>("select not_before,status from outbound_messages where kind='followup' and status<>'sent'")).rows[0]!;
+    assert.equal(waiting.status, 'pending');
+    assert.ok(waiting.not_before.getTime() - sent[0]!.at >= 5 * 60_000 - 1000, 'the second touch is not earlier than the gap');
+  } finally { await f.pg.close(); }
+});
+
+test('service limit spent: the sector map and a sector answer do not call the model', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('маникюр');
+    await saveRuntimeSettings(f.db, t, { knowledge_indexing_hourly_limit: 1 });
+    invalidateOwnerSettings(f.db, t);
+    const { reserveKnowledgeIndex } = await import('./knowledge-index-rate-limit.js');
+    assert.equal((await reserveKnowledgeIndex(t, 1, 100)).allowed, true, 'the only call of this hour is spent');
+    let calls = 0;
+    const counting = { async generateReply() { calls++; return { text: '{"rules":["правило"]}' }; } } as AIProvider;
+    assert.equal(await runSectorMap(f.db, t, null, counting), 'retry');
+    await addSectorQuestions(f.db, t);
+    const q = (await f.pg.query("select * from owner_questions where tenant_id=$1 and topic='sector-2'", [t])).rows[0] as unknown as OwnerQuestion;
+    assert.equal((await answerOwnerQuestion(f.db, t, q, 'ответ', 'whatsapp', { taskAI: counting, embedder: null })).status, 'failed');
+    assert.equal(calls, 0, 'no model call while the service limit is spent');
   } finally { await f.pg.close(); }
 });

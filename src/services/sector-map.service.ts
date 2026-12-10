@@ -1,3 +1,4 @@
+import { reserveKnowledgeIndex } from './knowledge-index-rate-limit.js';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseClient } from '../db/supabase.js';
@@ -99,6 +100,9 @@ export async function runSectorMap(db: DatabaseClient, tenantId: string, provide
   // A service call: the task model, not counted in the client's monthly messages, within the service-call limits.
   const model = ai === undefined ? meterAI(db, tenantId, createTaskAIProvider(), { purpose: 'sector_map', billable_message: false }) : ai;
   if (!model) return 'retry';
+  // The service-call limits of the business: spent — no model call, the job retries later.
+  const limits = behavior(await loadOwnerSettings(db, tenantId));
+  if (!(await reserveKnowledgeIndex(tenantId, limits.knowledge_indexing_hourly_limit, limits.knowledge_indexing_daily_limit)).allowed) return 'retry';
   const maps = await db.from('sector_maps').select('sector_key,names,description,template_key,notice_message_ids');check(maps.error, 'Sector maps unavailable');
   let match: Match | null = null;
   try { match = await matchSector(model, sector, (maps.data ?? []) as MapRow[]); } catch { console.warn('sector_match_unavailable', { tenantId }); }

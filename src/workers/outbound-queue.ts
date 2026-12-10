@@ -257,7 +257,13 @@ export class OutboundProcessor {
       if (row.deadline_at && Date.now() + 15_000 > Date.parse(row.deadline_at)) { await this.expire(row); return; }
       if (row.kind === 'followup') {
         const { followupStillAllowed } = await import('../services/followup.service.js');
-        if (!(await followupStillAllowed(this.db, row as OutboundRow & { dedupe_key?: string | null }))) {
+        const allowed = await followupStillAllowed(this.db, row as OutboundRow & { dedupe_key?: string | null });
+        if (allowed instanceof Date) {
+          const deferred = await this.db.from('outbound_messages').update({ status: 'pending', started_at: null, not_before: allowed.toISOString() }).eq('id', row.id).eq('status', 'sending');
+          if (deferred.error) throw new Error('Outbound followup deferral failed');
+          this.wake(allowed); return;
+        }
+        if (!allowed) {
           const cancelled = await this.db.from('outbound_messages').update({ status: 'cancelled', started_at: null }).eq('id', row.id).eq('status', 'sending');
           if (cancelled.error) throw new Error('Outbound cancellation failed');
           return;
@@ -272,6 +278,10 @@ export class OutboundProcessor {
       const linked = await this.db.from('messages').update({ waha_msg_id: sent.id }).eq('tenant_id', row.tenant_id).eq('outbound_message_id', row.id);
       if (linked.error) console.error('outbound_message_link_failed');
       if (row.kind === 'owner_answer_delivery') await this.ownerAnswerOutcome(row, 'sent');
+      if (row.kind === 'followup') {
+        try { const { markFollowupSent } = await import('../services/followup.service.js'); await markFollowupSent(this.db, row as OutboundRow & { dedupe_key?: string | null }); }
+        catch { console.error('followup_mark_sent_failed', { tenantId: row.tenant_id }); }
+      }
       try { await recordUsageEvent(this.db, { tenantId: row.tenant_id, eventType: 'message_sent', eventKey: sent.id }); }
       catch { console.error('outbound_usage_record_failed'); }
       let gap = this.provider.startTyping ? gapMs(row.kind, config) : 0;
