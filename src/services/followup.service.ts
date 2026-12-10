@@ -195,9 +195,11 @@ async function sendOne(db: DatabaseClient, provider: WhatsAppProvider, f: Planne
  * The business's pace by the outbox (the source of truth for delivery, even when a «sent» mark was lost): the gap after
  * the last delivered touch and the daily limit. `withQueued` — touches waiting in the outbox count towards the limit too.
  */
+// Delivered = the provider returned a message id (status «sent», or «failed» with sent_state_uncertain when only the
+// local bookkeeping failed); such a row always has sent_at.
 async function tenantPace(db: DatabaseClient, tenantId: string, ownOutboundId: string | null, config: ReturnType<typeof behavior>, now: Date, withQueued: boolean): Promise<{ gapUntil: Date; overLimit: boolean }> {
   const dayStart = new Date(now.getTime() - 86_400_000).toISOString();
-  let sentQuery = db.from('outbound_messages').select('sent_at').eq('tenant_id', tenantId).eq('kind', 'followup').eq('status', 'sent').gte('sent_at', dayStart);
+  let sentQuery = db.from('outbound_messages').select('sent_at').eq('tenant_id', tenantId).eq('kind', 'followup').not('waha_msg_id', 'is', null).gte('sent_at', dayStart);
   if (ownOutboundId) sentQuery = sentQuery.neq('id', ownOutboundId);
   const sent = await sentQuery.order('sent_at', { ascending: false });check(sent.error, 'Outbox unavailable');
   let count = sent.data?.length ?? 0;
@@ -249,8 +251,9 @@ export async function followupStillAllowed(db: DatabaseClient, outbound: { id: s
 async function reconcileQueued(db: DatabaseClient): Promise<void> {
   const queued = await db.from('followups').select('id,tenant_id,outbound_message_id').eq('status', 'queued').not('outbound_message_id', 'is', null).limit(500);check(queued.error, 'Follow-ups unavailable');
   for (const f of queued.data ?? []) {
-    const out = await db.from('outbound_messages').select('id,status,sent_at').eq('id', String(f.outbound_message_id)).maybeSingle();check(out.error, 'Outbox unavailable');
-    if (['failed', 'expired', 'cancelled'].includes(String(out.data?.status ?? '')) || !out.data) await markFollowupNotSent(db, { id: String(f.outbound_message_id), tenant_id: String(f.tenant_id), dedupe_key: `followup:${f.id}` });
+    const out = await db.from('outbound_messages').select('id,status,sent_at,waha_msg_id').eq('id', String(f.outbound_message_id)).maybeSingle();check(out.error, 'Outbox unavailable');
+    if (out.data?.waha_msg_id) await markFollowupSent(db, { id: String(out.data.id), tenant_id: String(f.tenant_id), dedupe_key: `followup:${f.id}` }, new Date(String(out.data.sent_at ?? new Date().toISOString())));
+    else if (['failed', 'expired', 'cancelled'].includes(String(out.data?.status ?? '')) || !out.data) await markFollowupNotSent(db, { id: String(f.outbound_message_id), tenant_id: String(f.tenant_id), dedupe_key: `followup:${f.id}` });
     else if (out.data.status === 'sent' && out.data.sent_at) await markFollowupSent(db, { id: String(out.data.id), tenant_id: String(f.tenant_id), dedupe_key: `followup:${f.id}` }, new Date(String(out.data.sent_at)));
   }
 }

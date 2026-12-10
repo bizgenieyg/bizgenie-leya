@@ -298,8 +298,13 @@ export class OutboundProcessor {
       if (sentId) {
         // A confirmed WAHA send must never be retried merely because local accounting failed.
         const uncertain = await this.db.from('outbound_messages').update({ status: 'failed', attempts: row.attempts + 1,
-          last_error: 'sent_state_uncertain', waha_msg_id: sentId, started_at: null }).eq('id', row.id);
+          last_error: 'sent_state_uncertain', waha_msg_id: sentId, sent_at: new Date().toISOString(), started_at: null }).eq('id', row.id);
         if (uncertain.error) console.error('outbound_sent_state_persistence_failed');
+        // The provider confirmed it: a touch counts as delivered (the gap, the cooldown), never as «not sent».
+        if (row.kind === 'followup') {
+          try { const { markFollowupSent } = await import('../services/followup.service.js'); await markFollowupSent(this.db, row as OutboundRow & { dedupe_key?: string | null }); }
+          catch { console.error('followup_mark_sent_failed', { tenantId: row.tenant_id }); }
+        }
         await logSystemEvent(this.db, { tenantId: row.tenant_id, level: 'error', event: 'outbound_sent_state_uncertain', details: { outboundId: row.id } });
         return;
       }

@@ -361,7 +361,7 @@ test('follow-up bookkeeping: a delivered touch left «queued» is fixed from the
     const day = (n: number) => new Date(now.getTime() - n * 86_400_000).toISOString();
     // Planned 40 days ago, delivered 10 days ago; the «sent» mark was lost.
     const old = (await f.pg.query<{ id: string }>("insert into followups(tenant_id,conversation_id,client_id,topic,episode_last_message_at,scheduled_for,status,created_at) values($1,$2,$3,'гель-лак',$4,$4,'queued',$4) returning id", [t, conv, client, day(40)])).rows[0]!.id;
-    const out = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority,sent_at) values($1,'s1','972500000401@c.us','Напомню','followup',$2,'sent',3,$3) returning id", [t, `followup:${old}`, day(10)])).rows[0]!.id;
+    const out = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority,sent_at,waha_msg_id) values($1,'s1','972500000401@c.us','Напомню','followup',$2,'sent',3,$3,'wa0') returning id", [t, `followup:${old}`, day(10)])).rows[0]!.id;
     await f.pg.query('update followups set outbound_message_id=$2 where id=$1', [old, out]);
     await runFollowups(f.db, () => ({}) as WhatsAppProvider, now);
     const row = (await f.pg.query<{ status: string; sent_at: Date }>('select status,sent_at from followups where id=$1', [old])).rows[0]!;
@@ -395,7 +395,7 @@ test('follow-up pace and failures by the outbox: a delivery with a lost mark kee
     };
     // Delivered a minute ago, its «sent» mark lost: the next touch still waits for the gap.
     const a = await touch(1);
-    await f.pg.query("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority,sent_at) values($1,'s1','x@c.us','Напомню','followup',$2,'sent',3,$3)", [t, `followup:${a.id}`, new Date(now.getTime() - 60_000).toISOString()]);
+    await f.pg.query("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority,sent_at,waha_msg_id) values($1,'s1','x@c.us','Напомню','followup',$2,'sent',3,$3,'wa1')", [t, `followup:${a.id}`, new Date(now.getTime() - 60_000).toISOString()]);
     const b = await touch(2);
     const outB = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority) values($1,'s1','97250000050'||'2@c.us','Напомню','followup',$2,'sending',3) returning id", [t, `followup:${b.id}`])).rows[0]!.id;
     const verdict = await followupStillAllowed(f.db, { id: outB, tenant_id: t, dedupe_key: `followup:${b.id}` }, now);
@@ -410,5 +410,39 @@ test('follow-up pace and failures by the outbox: a delivery with a lost mark kee
     await settleAllOutboundQueues();
     await stopOutboundQueue(f.db);
     assert.deepEqual((await f.pg.query('select status,skip_reason from followups where id=$1', [c.id])).rows[0], { status: 'skipped', skip_reason: 'send_failed' });
+  } finally { await f.pg.close(); }
+});
+
+test('follow-up: the provider confirmed but the outbox «sent» write failed — it still counts as delivered', async () => {
+  const f = await fixture();
+  try {
+    const t = await f.tenant('маникюр');
+    await saveRuntimeSettings(f.db, t, { followup_enabled: true, followup_text: { ru: 'Напомню про {topic}' }, followup_hours_start: '00:00', followup_hours_end: '23:59', followup_friday_cutoff: '23:59' });
+    invalidateOwnerSettings(f.db, t);
+    await f.pg.query("insert into whatsapp_instances(tenant_id,session_name,waha_url) values($1,'s1','http://waha.test')", [t]);
+    const { allowedAt, tenantCalendar } = await import('./followup.service.js');
+    if (!allowedAt(new Date(), await tenantCalendar(f.db, t, await loadOwnerSettings(f.db, t)))) return; // Saturday in the business zone
+    const ago = new Date(Date.now() - 20 * 3_600_000).toISOString();
+    const ids: string[] = [];
+    for (const n of [1, 2]) {
+      const client = ((await f.db.from('clients').insert({ tenant_id: t, phone: `97250000060${n}`, whatsapp_jid: `97250000060${n}@c.us` }).select('id').single()).data as { id: string }).id;
+      const conv = (await f.pg.query<{ id: string }>('insert into conversations(tenant_id,client_id) values($1,$2) returning id', [t, client])).rows[0]!.id;
+      const reply = (await f.pg.query<{ id: string }>("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority) values($1,'s1','x@c.us','ответ','reply',gen_random_uuid()::text,'sent',0) returning id", [t])).rows[0]!.id;
+      await f.pg.query("insert into messages(tenant_id,conversation_id,from_me,body,created_at,outbound_message_id) values($1,$2,true,'120 ₪',$3,$4)", [t, conv, ago, reply]);
+      const id = (await f.pg.query<{ id: string }>("insert into followups(tenant_id,conversation_id,client_id,topic,episode_last_message_at,scheduled_for,status) values($1,$2,$3,'гель-лак',$4,$4,'queued') returning id", [t, conv, client, ago])).rows[0]!.id;
+      await f.pg.query("insert into outbound_messages(tenant_id,session,chat_id,text,kind,dedupe_key,status,priority,not_before) values($1,'s1',$2,'Напомню','followup',$3,'pending',3,now())", [t, `97250000060${n}@c.us`, `followup:${id}`]);
+      ids.push(id);
+    }
+    await f.pg.query("create function fail_sent() returns trigger language plpgsql as $$ begin raise exception 'boom'; end $$");
+    await f.pg.query("create trigger fail_sent before update on outbound_messages for each row when (new.kind = 'followup' and new.status = 'sent') execute function fail_sent()");
+    const sent: number[] = [];
+    const provider = { async sendMessage() { sent.push(Date.now()); return { id: `w${sent.length}` }; } } as unknown as WhatsAppProvider;
+    const { startOutboundQueue, stopOutboundQueue } = await import('../workers/outbound-queue.js');
+    startOutboundQueue(f.db, provider);
+    await settleAllOutboundQueues();
+    await stopOutboundQueue(f.db);
+    assert.equal(sent.length, 1, 'the second touch waits for the gap');
+    const statuses = (await f.pg.query<{ status: string }>('select status from followups order by status')).rows.map(r => r.status);
+    assert.deepEqual(statuses, ['queued', 'sent'], 'the confirmed touch is «sent», not «skipped»');
   } finally { await f.pg.close(); }
 });
