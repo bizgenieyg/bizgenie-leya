@@ -49,6 +49,8 @@ export const TEMPLATE_DEFAULTS: Record<string,Record<string,string>> = {
   "owner.daily_reason_missing": {"ru": "нет нужного", "he": "אין את מה שחיפש", "en": "we don't have what they need"},
   "owner.daily_reason_silent": {"ru": "ушёл молча", "he": "עזב בלי להגיד", "en": "left without a word"},
   "owner.daily_reason_other": {"ru": "другое", "he": "אחר", "en": "other"},
+  // Z23: the weekly dialog quality summary for the operator (all businesses, counted by code).
+  "operator.quality_weekly": {"ru": "📊 Качество бесед за неделю до {date}\n\n{lines}", "he": "📊 איכות שיחות בשבוע עד {date}\n\n{lines}", "en": "📊 Dialog quality for the week to {date}\n\n{lines}"},
   "operator.quality_report": {"ru": "🔎 Контроль ответов за {date}: {count}\n\n{lines}", "he": "🔎 בקרת תשובות ל-{date}: {count}\n\n{lines}", "en": "🔎 Reply review for {date}: {count}\n\n{lines}"},
   // Z11: the owner's rules from WhatsApp; one bundled interview message a day.
   "owner.address_simultaneous": {"ru": "Во всех местах принимают одновременно (есть сотрудники) — клиент выбирает, где удобнее.", "he": "בכל המקומות מקבלים במקביל (יש צוות) — הלקוח בוחר איפה נוח לו.", "en": "All locations work at the same time (there is staff) — the client chooses where is convenient."},

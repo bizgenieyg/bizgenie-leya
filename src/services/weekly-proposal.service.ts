@@ -43,6 +43,17 @@ export async function runWeeklyProposals(db: DatabaseClient, providerFor: () => 
   }
 }
 
+/** Z23: issues that come from the core, not from this business — never proposed to the owner. */
+const CORE_ISSUES = ['dead_end_after_reply', 'bureaucratic'];
+type WeekDialog = { outcome?: string; reason?: string | null; summary?: string; issue?: string | null; turn_excerpt?: string | null };
+/** The model's input: why clients left, and the week's weak replies of this business (core failures go only to the operator). Empty — null. */
+export function weeklyInput(week: WeekDialog[]): string | null {
+  const lost = week.filter(d => d.outcome === 'lost').slice(0, 40);
+  const issues = week.filter(d => d.issue && !CORE_ISSUES.includes(d.issue) && d.turn_excerpt).slice(0, 20);
+  const lines = [...lost.map(d => `- ${d.reason ?? 'other'}: ${String(d.summary ?? '').slice(0, 120)}`), ...issues.map(d => `- ответ ассистента (${d.issue}): «${String(d.turn_excerpt).slice(0, 200)}»`)];
+  return lines.length ? lines.join('\n') : null;
+}
+
 export async function runTenantWeekly(db: DatabaseClient, tenantId: string, session: string, provider: WhatsAppProvider, now: Date, ai?: AIProvider | null): Promise<'sent' | 'nothing' | 'skipped'> {
   const settings = await loadOwnerSettings(db, tenantId), config = behavior(settings), zone = settings.time_zone ?? DEFAULT_TIME_ZONE;
   if (!hasOwnerContact(settings) || isWithinQuietHours(settings, now)) return 'skipped';
@@ -55,10 +66,10 @@ export async function runTenantWeekly(db: DatabaseClient, tenantId: string, sess
   if ((asked.data ?? []).some(q => q.sent_at && day(new Date(String(q.sent_at))) === day(now))) return 'skipped';
   // The week's lost dialogs from the nightly reviews; a marker row stops a second call this week either way.
   const reports = await db.from('owner_daily_reports').select('dialogs').eq('tenant_id', tenantId).gte('report_date', new Date(now.getTime() - 7 * 86_400_000).toISOString().slice(0, 10));check(reports.error, 'Reports unavailable');
-  const lost = (reports.data ?? []).flatMap(r => Array.isArray(r.dialogs) ? r.dialogs as Array<{ outcome?: string; reason?: string | null; summary?: string }> : []).filter(d => d.outcome === 'lost').slice(0, 40);
+  const input = weeklyInput((reports.data ?? []).flatMap(r => Array.isArray(r.dialogs) ? r.dialogs as WeekDialog[] : []));
   // Nothing to propose: a closed marker row (does not touch the owner's waiting proposal), so the week is not retried.
   const empty = async () => check((await db.from('owner_rule_proposals').insert({ tenant_id: tenantId, action: 'add', status: 'superseded', source: 'whatsapp', payload: { weekly: true, empty: true }, decided_at: now.toISOString() })).error, 'Proposal save failed');
-  if (!lost.length) { await empty(); return 'nothing'; }
+  if (!input) { await empty(); return 'nothing'; }
   const model = ai === undefined ? meterAI(db, tenantId, createTaskAIProvider(), { purpose: 'weekly_proposal', billable_message: false }) : ai;
   if (!model) return 'skipped';
   // The service-call limits of the business: spent — no model call this time.
@@ -67,7 +78,7 @@ export async function runTenantWeekly(db: DatabaseClient, tenantId: string, sess
   let rule = '';
   try {
     const raw = (await model.generateReply({ systemPrompt: (await sectorPrompt('weekly')).replace('{language}', LANGUAGE_NAMES[config.owner_language] ?? config.owner_language),
-      userMessage: lost.map(d => `- ${d.reason ?? 'other'}: ${String(d.summary ?? '').slice(0, 120)}`).join('\n'), generation: { maxOutputTokens: 512 } })).text;
+      userMessage: input, generation: { maxOutputTokens: 512 } })).text;
     const value = parseJsonObject(raw)?.rule;
     rule = typeof value === 'string' ? value.trim() : '';
   } catch { console.warn('weekly_proposal_unavailable', { tenantId }); return 'skipped'; }

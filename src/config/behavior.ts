@@ -142,6 +142,11 @@ export const BEHAVIOR_DEFAULTS = {
   sector_map_max_chars: 0,
   sector_weekly_weekday: 0,
   sector_weekly_hour: 10,
+  // Z23 dialog quality. Operator: the weekly summary day (0 = Sunday) and hour (the platform business's zone); how long
+  // the two replies of a weak/bad dialog are kept for review.
+  quality_weekly_weekday: 0,
+  quality_weekly_hour: 9,
+  quality_samples_retention_days: 90,
   // Z22 follow-up. Operator: delay after the last message, the latest send, the window, Friday cutoff, limits.
   followup_delay_hours: 24,
   followup_max_delay_hours: 48,

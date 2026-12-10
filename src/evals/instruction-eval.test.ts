@@ -6,7 +6,9 @@ import { codeChecks, emptyStats, formatInstructionReport, loadInstructionScenari
 test('scenarios: 5 traps + own per tenant (BizGenie + 6 of the 26.10 dialog, Z12, + 2 client demos, Z15, + 3 price traps for ira/manicure, Z18), variables and owner name filled', () => {
   const file = loadInstructionScenarios(readFileSync('evals/instructions/scenarios.yaml', 'utf8'));
   const biz = tenantScenarios(file, 'bizgenie', 'Юрий'), ira = tenantScenarios(file, 'ira', 'Ирена');
-  assert.equal(biz.length, 27); assert.equal(ira.length, 22);
+  // Z23: + 2 greeting traps for every tenant (Z23-1, Z23-2), + the 12.11 dialog for BizGenie.
+  assert.equal(biz.length, 30); assert.equal(ira.length, 24);
+  assert.ok(ira.every(s => s.rules?.length === 5), 'Ira\'s own rules run with each of her scenarios');
   // Z18: the price traps of a specialist's cabinet — ira and manicure, not BizGenie (its demo may invent prices).
   assert.deepEqual(ira.filter(x => x.id.includes('Z18-')).map(x => x.id), ['I11-Z18-discount', 'I12-Z18-price-unknown', 'I13-Z18-bundle']);
   assert.equal(tenantScenarios(file, 'manicure', 'Ольга').filter(x => x.id.includes('Z18-')).length, 3);

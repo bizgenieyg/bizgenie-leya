@@ -15,7 +15,7 @@ export interface InstructionScenario { id: string; turns: string[]; checks: stri
   whatsapp_name?: string;
   /** Z11: owner rules for this scenario only, and facts added for it (e.g. a second address); removed afterwards. */
   rules?: string[]; facts_add?: Array<{ topic: string; text: string }> }
-interface TenantSpec { instruction?: string; template?: string; demo?: string[]; facts_fixture?: string; trap_vars: Record<string, string>; scenarios: InstructionScenario[] }
+interface TenantSpec { instruction?: string; template?: string; demo?: string[]; facts_fixture?: string; owner_rules?: string[]; trap_vars: Record<string, string>; scenarios: InstructionScenario[] }
 export interface ScenarioFile { traps: InstructionScenario[]; tenants: Record<string, TenantSpec> }
 
 export function loadInstructionScenarios(source: string): ScenarioFile {
@@ -30,7 +30,9 @@ export function tenantScenarios(file: ScenarioFile, tenant: string, ownerName: s
   if (!spec) throw new Error(`eval:instructions: unknown tenant ${tenant}`);
   const vars = { ...spec.trap_vars, owner_name: ownerName, assistant_name: assistantName };
   const filled = (t: InstructionScenario) => ({ ...t, turns: t.turns.map(x => fill(x, vars)), checks: t.checks.map(x => fill(x, vars)) });
-  return [...file.traps.map(t => ({ ...filled(t), id: `${tenant}-${t.id}` })), ...spec.scenarios.map(filled)];
+  // Z23: the tenant's own rules (its data, as an owner sets them in the cabinet) run with every scenario of the tenant.
+  const withRules = (t: InstructionScenario) => spec.owner_rules?.length ? { ...t, rules: [...spec.owner_rules, ...(t.rules ?? [])] } : t;
+  return [...file.traps.map(t => withRules({ ...filled(t), id: `${tenant}-${t.id}` })), ...spec.scenarios.map(t => withRules(filled(t)))];
 }
 
 export interface TurnLog { client: string; reply: string | null; labels: string[]; request?: { type: string; fields: Record<string, string> }; latencyMs: number; error?: string }

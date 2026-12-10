@@ -1302,3 +1302,33 @@ test('Z14: the business number added to and removed from a foreign group — no 
   assert.equal(h.sent.length, 0, 'nothing sent anywhere');
   assert.deepEqual({ clients: await count('clients'), conversations: await count('conversations'), escalations: await count('escalations'), messages: await count('messages') }, before);
 });
+
+test('Z23: the nightly review rates each dialog; a dead end after a bureaucratic greeting is kept for the operator, the owner report does not change', async () => {
+  const { runTenantDailyReport, qualityWeeklyLines } = await import('./daily-report.service.js');
+  const g = await pgHarness();
+  await g.pg.query("insert into messages(conversation_id,tenant_id,from_me,body,msg_type,created_at) values($1,$2,false,'הי','text','2026-10-27T10:00:00Z'),($1,$2,true,'שלום רפאל, אני ליה, העוזרת הווירטואלית של BizGenie. במה אוכל לעזור לך היום?','text','2026-10-27T10:00:05Z')", [g.conversationId, g.tenant]);
+  const ai = { async generateReply(input: { systemPrompt?: string }) {
+    assert.match(input.systemPrompt ?? '', /dead_end_after_reply/, 'the same call rates the quality');
+    return { text: JSON.stringify({ dialogs: [{ id: g.conversationId, summary: 'поздоровался и замолчал', outcome: 'lost', reason: 'silent', quality: 'bad', issue: 'dead_end_after_reply',
+      turn_excerpt: 'שלום [имя], אני ליה, העוזרת הווירטואלית של BizGenie', client_text: 'הי', stop_reply: 'שלום [имя], אני ליה, העוזרת הווירטואלית של BizGenie. במה אוכל לעזור לך היום?' }], findings: [] }) }; } };
+  assert.equal(await runTenantDailyReport(g.db, g.tenant, 'session', g.provider, new Date('2026-10-28T07:05:00Z'), ai), 'sent'); await settleAllOutboundQueues();
+  const report = g.sent.find(m => m.chatId === reports)!;
+  assert.doesNotMatch(report.text, /dead_end|quality|качеств/i, 'the owner report is as before');
+  const day = (await g.pg.query<{ dialogs: Array<Record<string, unknown>> }>('select dialogs from owner_daily_reports where tenant_id=$1', [g.tenant])).rows[0]!.dialogs[0]!;
+  assert.equal(day.quality, 'bad'); assert.equal(day.issue, 'dead_end_after_reply'); assert.equal(day.client_turns, 1); assert.equal(day.language, 'he');
+  const sample = (await g.pg.query('select quality,issue,language,client_text,reply_text from dialog_quality_samples where tenant_id=$1', [g.tenant])).rows;
+  assert.equal(sample.length, 1); assert.equal((sample[0] as { issue: string }).issue, 'dead_end_after_reply'); assert.equal((sample[0] as { client_text: string }).client_text, 'הי');
+  // A good dialog: no sample, quality kept.
+  const h = await pgHarness();
+  await h.pg.query("insert into messages(conversation_id,tenant_id,from_me,body,msg_type,created_at) values($1,$2,false,'Привет','text','2026-10-27T10:00:00Z'),($1,$2,true,'Привет! Как вас зовут?','text','2026-10-27T10:00:05Z'),($1,$2,false,'Аня','text','2026-10-27T10:01:00Z')", [h.conversationId, h.tenant]);
+  const good = { async generateReply() { return { text: JSON.stringify({ dialogs: [{ id: h.conversationId, summary: 'знакомство', outcome: 'in_progress', quality: 'good', issue: 'bureaucratic', turn_excerpt: 'x' }], findings: [] }) }; } };
+  assert.equal(await runTenantDailyReport(h.db, h.tenant, 'session', h.provider, new Date('2026-10-28T07:05:00Z'), good), 'sent');
+  const d2 = (await h.pg.query<{ dialogs: Array<Record<string, unknown>> }>('select dialogs from owner_daily_reports where tenant_id=$1', [h.tenant])).rows[0]!.dialogs[0]!;
+  assert.equal(d2.quality, 'good'); assert.equal(d2.issue, null, 'no issue for a good dialog'); assert.equal(d2.client_turns, 2);
+  assert.equal((await h.pg.query('select 1 from dialog_quality_samples')).rows.length, 0);
+  // The weekly summary is counted by code: share of dead ends after the first reply, top issues with excerpts, by language.
+  const lines = qualityWeeklyLines([day as never, d2 as never, { language: 'he', quality: 'weak', issue: 'repeated', turn_excerpt: 'שוב', client_turns: 3 }]);
+  assert.equal(lines[0], 'he: бесед 2, оборвались после первого ответа 1 (50%)');
+  assert.match(lines.join('\n'), /dead_end_after_reply: 1 — «שלום \[имя\]/);
+  assert.match(lines.join('\n'), /^ru: бесед 1, оборвались после первого ответа 0 \(0%\)$/m);
+});

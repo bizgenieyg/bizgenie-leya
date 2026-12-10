@@ -105,6 +105,9 @@ export function validateRuntimePatch(input:Record<string,unknown>) {
   else if(key==='sector_map_max_chars')behaviorPatch[key]=integer(key,value,0,50000);
   else if(key==='sector_weekly_weekday')behaviorPatch[key]=integer(key,value,0,6);
   else if(key==='sector_weekly_hour')behaviorPatch[key]=integer(key,value,0,23);
+  else if(key==='quality_weekly_weekday')behaviorPatch[key]=integer(key,value,0,6);
+  else if(key==='quality_weekly_hour')behaviorPatch[key]=integer(key,value,0,23);
+  else if(key==='quality_samples_retention_days')behaviorPatch[key]=integer(key,value,1,365);
   else if(key==='followup_delay_hours')behaviorPatch[key]=integer(key,value,1,168);
   else if(key==='followup_max_delay_hours')behaviorPatch[key]=integer(key,value,1,336);
   else if(['followup_hours_start','followup_hours_end','followup_friday_cutoff'].includes(key)){if(!time(value))throw new HttpError(400,`Invalid setting: ${key}`);behaviorPatch[key]=value;}

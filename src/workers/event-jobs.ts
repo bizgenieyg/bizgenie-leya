@@ -140,6 +140,10 @@ async function runRetentionSweep(db: DatabaseClient, job: ScheduledJob, now: Dat
     try {
       await purgeExpiredMessages(db, row.tenant_id, behavior(settings).message_retention_days, now);
     } catch { console.error('message_retention_sweep_failed', { tenantId: row.tenant_id }); }
+    // Z23: the two replies of weak/bad dialogs, past quality_samples_retention_days.
+    const samplesCutoff = new Date(now.getTime() - Number(behavior(settings).quality_samples_retention_days) * 24 * 60 * 60_000).toISOString();
+    const samples = await db.from('dialog_quality_samples').delete().eq('tenant_id', row.tenant_id).lt('created_at', samplesCutoff);
+    if (samples.error) console.error('quality_samples_retention_sweep_failed', { tenantId: row.tenant_id });
     try {
       await purgeExpiredSimulatorMessages(db, row.tenant_id, behavior(settings).context_retention_hours, now);
     } catch { console.error('simulator_retention_sweep_failed', { tenantId: row.tenant_id }); }

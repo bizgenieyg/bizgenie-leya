@@ -4,7 +4,7 @@ import type { WhatsAppProvider } from '../providers/whatsapp/whatsapp-provider.i
 import { behavior } from './runtime-settings.service.js';
 import { hasOwnerContact, loadOwnerSettings, type OwnerSettings } from './owner-settings.service.js';
 import { isWithinQuietHours } from './escalation.service.js';
-import { renderText } from './templates.service.js';
+import { renderText, languageOf } from './templates.service.js';
 import { activeFacts, factsMarkdown } from './business-facts.service.js';
 import { meterAI } from './metered-providers.js';
 import { createAIProvider } from '../providers/ai/index.js';
@@ -29,7 +29,12 @@ const ICONS: Record<Outcome, string> = { request: '✅', lost: '❌', in_progres
 const REASONS = ['price', 'date', 'missing', 'silent', 'other'] as const;
 const LANGUAGE_NAMES: Record<string, string> = { he: 'иврит', ru: 'русский', en: 'английский' };
 const FINDING_KINDS = ['price_not_in_facts', 'term_not_in_facts', 'promise_for_owner', 'contradicts_facts', 'sector_map_conflict', 'other'];
-export interface ReviewedDialog { id: string; summary: string; outcome: Outcome; reason: (typeof REASONS)[number] | null; followup: boolean; topic: string | null }
+export const QUALITIES = ['good', 'weak', 'bad'] as const;
+export const ISSUES = ['dead_end_after_reply', 'not_answered', 'repeated', 'bureaucratic', 'own_opinion', 'other'] as const;
+export type Issue = (typeof ISSUES)[number];
+export interface ReviewedDialog { id: string; summary: string; outcome: Outcome; reason: (typeof REASONS)[number] | null; followup: boolean; topic: string | null;
+  /** Z23: how the assistant talked (null — the model did not say); the main issue and texts only for weak/bad. */
+  quality: (typeof QUALITIES)[number] | null; issue: Issue | null; turn_excerpt: string | null; client_text: string | null; stop_reply: string | null }
 export interface Finding { id: string; kind: string; reply_excerpt: string; note: string }
 
 const localParts = (now: Date, zone: string) => Object.fromEntries(zonedDateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, zone)
@@ -59,7 +64,12 @@ export function parseReview(raw: string, ids: string[]): { ok: boolean; dialogs:
     // Z22: a follow-up candidate only for an unfinished dialog with a short clean topic (≤ 6 words).
     const topic = typeof d.topic === 'string' ? d.topic.replace(/[<>{}\[\]]/g, '').trim() : '';
     const followup = outcome === 'in_progress' && d.followup === true && !!topic && topic.length <= 80 && topic.split(/\s+/).length <= 6;
-    return { id, summary: typeof d.summary === 'string' ? d.summary.replace(/[<>{}]/g, '').slice(0, 120) : '—', outcome, reason, followup, topic: followup ? topic : null };
+    const quality = QUALITIES.includes(d.quality as never) ? d.quality as ReviewedDialog['quality'] : null;
+    const poor = quality === 'weak' || quality === 'bad';
+    const text = (v: unknown, max: number) => poor && typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null;
+    return { id, summary: typeof d.summary === 'string' ? d.summary.replace(/[<>{}]/g, '').slice(0, 120) : '—', outcome, reason, followup, topic: followup ? topic : null,
+      quality, issue: poor ? (ISSUES.includes(d.issue as never) ? d.issue as Issue : 'other') : null,
+      turn_excerpt: text(d.turn_excerpt, 200), client_text: text(d.client_text, 1000), stop_reply: text(d.stop_reply, 1000) };
   });
   ok = ok && ids.length > 0 && ids.every(id => OUTCOMES.includes(byId.get(id)?.outcome as Outcome));
   const known = new Set(ids);
@@ -173,7 +183,16 @@ export async function runTenantDailyReport(db: DatabaseClient, tenantId: string,
   const namesOf = (id: string) => { const c = clientOf.get(id); return [c?.preferred_name, c?.name].filter((n): n is string => typeof n === 'string' && !!n.trim()); };
   if (review.findings.length) check((await db.from('quality_findings').insert(review.findings.map(f => ({ tenant_id: tenantId, conversation_id: f.id, report_date: due.reportDate, kind: f.kind,
     reply_excerpt: withoutPersonalData(f.reply_excerpt, namesOf(f.id)) || null, note: withoutPersonalData(f.note, namesOf(f.id)) || null })))).error);
-  check((await done({ conversations: ids.length, sent_at: new Date().toISOString(), dialogs: review.dialogs.map(d => ({ id: d.id, outcome: d.outcome, reason: d.reason, summary: d.summary, followup: d.followup, topic: d.topic })) })).error);
+  // Z23: the quality of each dialog goes with the day's result (counted by code for the operator's weekly summary); the
+  // two replies of a weak/bad dialog are kept apart for quality_samples_retention_days. The owner's report does not change.
+  const meta = (id: string) => { const list = dialogs.get(id)!, first = list.find(m => !m.fromMe)?.text ?? '';
+    const lang = first.trim() ? languageOf(first) : null; return { client_turns: list.filter(m => !m.fromMe).length, language: ['he', 'ru', 'en'].includes(String(lang)) ? lang : null }; };
+  const clean = (v: string | null, id: string) => v ? withoutPersonalData(v, namesOf(id)) || null : null;
+  const samples = review.dialogs.filter(d => d.quality === 'weak' || d.quality === 'bad').map(d => ({ tenant_id: tenantId, conversation_id: d.id, report_date: due.reportDate,
+    language: meta(d.id).language, quality: d.quality, issue: d.issue ?? 'other', client_text: clean(d.client_text, d.id), reply_text: clean(d.stop_reply, d.id) }));
+  for (const sample of samples) check((await db.from('dialog_quality_samples').upsert(sample, { onConflict: 'conversation_id,report_date' })).error);
+  check((await done({ conversations: ids.length, sent_at: new Date().toISOString(), dialogs: review.dialogs.map(d => ({ id: d.id, outcome: d.outcome, reason: d.reason, summary: d.summary, followup: d.followup, topic: d.topic,
+    quality: d.quality, issue: d.issue, turn_excerpt: clean(d.turn_excerpt, d.id), ...meta(d.id) })) })).error);
   try { await planFollowups(db, tenantId, settings, review.dialogs.filter(d => d.followup), now); } catch { console.warn('followup_plan_failed', { tenantId }); }
   return 'sent';
   } catch (error) { console.error('daily_report_attempt_failed', { tenantId, attempt }); throw error; }
@@ -227,6 +246,48 @@ export async function runPlatformQualityReport(db: DatabaseClient, provider: Wha
   return true;
 }
 
+type WeekDialog = { quality?: string | null; issue?: string | null; turn_excerpt?: string | null; client_turns?: number; language?: string | null };
+/** Z23: the lines of the weekly summary — per language: dialogs, dead ends right after the first reply, top-3 issues with excerpts. */
+export function qualityWeeklyLines(dialogs: WeekDialog[]): string[] {
+  const lines: string[] = [];
+  for (const lang of ['he', 'ru', 'en', null] as const) {
+    const list = dialogs.filter(d => (d.language ?? null) === lang);
+    if (!list.length) continue;
+    const deadEnd = list.filter(d => d.issue === 'dead_end_after_reply' && Number(d.client_turns) === 1).length;
+    const byIssue = new Map<string, WeekDialog[]>();
+    for (const d of list) if (d.issue) byIssue.set(d.issue, [...(byIssue.get(d.issue) ?? []), d]);
+    const top = [...byIssue.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0])).slice(0, 3);
+    lines.push(`${lang ?? '—'}: бесед ${list.length}, оборвались после первого ответа ${deadEnd} (${Math.round(deadEnd * 100 / list.length)}%)`);
+    for (const [issue, ds] of top) {
+      const excerpts = ds.map(d => d.turn_excerpt).filter((x): x is string => typeof x === 'string' && !!x.trim()).slice(0, 2).map(x => `«${withoutPersonalData(x, []).slice(0, 200)}»`);
+      lines.push(`  • ${issue}: ${ds.length}${excerpts.length ? ` — ${excerpts.join('; ')}` : ''}`);
+    }
+  }
+  return lines;
+}
+
+/** Z23: once a week (quality_weekly_weekday / quality_weekly_hour of the platform business) — the summary to the operator. */
+export async function runWeeklyQualitySummary(db: DatabaseClient, provider: WhatsAppProvider, now = new Date()): Promise<boolean> {
+  const number = (await systemValue(db, 'platform_report_number')).replace(/\D/g, ''), tenant = await systemValue(db, 'platform_report_tenant');
+  if (!number || !tenant) return false;
+  const settings = await loadOwnerSettings(db, tenant), config = behavior(settings), zone = settings.time_zone ?? DEFAULT_TIME_ZONE;
+  const p = Object.fromEntries(zonedDateTimeFormat('en-US', { weekday: 'short', hour: '2-digit', hourCycle: 'h23' }, zone).formatToParts(now).map(x => [x.type, x.value])) as Record<string, string>;
+  if (['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday ?? '') !== config.quality_weekly_weekday || Number(p.hour) < config.quality_weekly_hour) return false;
+  const today = localDay(now, zone), key = `quality-weekly:${today}`;
+  const sent = await db.from('outbound_messages').select('id').eq('tenant_id', tenant).eq('dedupe_key', key).limit(1);check(sent.error);
+  if (sent.data?.length) return false;
+  const from = new Date(Date.parse(`${today}T00:00:00Z`) - 7 * 86_400_000).toISOString().slice(0, 10);
+  const reports = await db.from('owner_daily_reports').select('dialogs').gte('report_date', from).lt('report_date', today).limit(5000);check(reports.error);
+  const dialogs = (reports.data ?? []).flatMap(r => Array.isArray(r.dialogs) ? r.dialogs as WeekDialog[] : []);
+  if (!dialogs.length) return false;
+  const instance = await db.from('whatsapp_instances').select('session_name').eq('tenant_id', tenant).maybeSingle();check(instance.error);
+  const chatId = `${number}@c.us`;
+  if (!instance.data?.session_name || !allowedRecipient(chatId)) return false;
+  const text = renderText(settings, 'operator.quality_weekly', 'ru', { date: today, lines: qualityWeeklyLines(dialogs).join('\n') });
+  await enqueueMessage(db, tenant, provider, { session: String(instance.data.session_name), chatId, text }, { kind: 'owner_notice', dedupeKey: key });
+  return true;
+}
+
 /** The hourly job: each tenant's report when its time has come, then the operator's message. */
 export async function runDailyReports(db: DatabaseClient, providerFor: () => WhatsAppProvider, now = new Date()): Promise<void> {
   const instances = await db.from('whatsapp_instances').select('tenant_id,session_name');check(instances.error);
@@ -236,6 +297,7 @@ export async function runDailyReports(db: DatabaseClient, providerFor: () => Wha
     catch { console.error('daily_report_failed', { tenantId: row.tenant_id }); }
   }
   try { await runPlatformQualityReport(db, providerFor(), now); } catch { console.error('quality_report_failed'); }
+  try { await runWeeklyQualitySummary(db, providerFor(), now); } catch { console.error('quality_weekly_failed'); }
   // Z16: both owner groups for owners connected before; then every group's welcome, once.
   try { const { ensureAllOwnerChannels } = await import('./owner-channels.service.js'); await ensureAllOwnerChannels(db, providerFor); } catch { console.error('owner_channels_ensure_failed'); }
   try { const { sendPendingHints } = await import('./owner-channels.service.js'); await sendPendingHints(db, providerFor); } catch { console.error('owner_channel_hints_failed'); }

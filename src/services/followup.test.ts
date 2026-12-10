@@ -90,3 +90,11 @@ test('weekly: the configured day and hour, once a week, later in the week when p
   assert.equal(weeklyDue(s, at('2026-12-07T08:00:00Z'), at('2026-12-06T08:30:00Z')), false, 'sent this week');
   assert.equal(weeklyDue(s, at('2026-12-13T08:00:00Z'), at('2026-12-06T08:30:00Z')), true, 'next Sunday');
 });
+
+test('Z23 weekly proposal input: the business\'s weak replies go in; core failures (greeting, bureaucratic) never', async () => {
+  const { weeklyInput } = await import('./weekly-proposal.service.js');
+  assert.equal(weeklyInput([{ issue: 'dead_end_after_reply', turn_excerpt: 'Я Лея, ИИ-ассистент' }, { issue: 'bureaucratic', turn_excerpt: 'Чем могу помочь?' }]), null);
+  const input = weeklyInput([{ outcome: 'lost', reason: 'price', summary: 'дорого' }, { issue: 'own_opinion', turn_excerpt: 'Звучит очень интересно!' }, { issue: 'bureaucratic', turn_excerpt: 'канцелярит' }])!;
+  assert.match(input, /- price: дорого/); assert.match(input, /own_opinion.*Звучит очень интересно/);
+  assert.doesNotMatch(input, /канцелярит/);
+});

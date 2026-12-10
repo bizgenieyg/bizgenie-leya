@@ -464,9 +464,9 @@ test('Z8: the core names the assistant by assistant_profiles.assistant_name; emp
       await f.say('сколько стоит?');
       const p = f.prompts.at(-1)!;
       assert.match(p.system, new RegExp(`^Ты — ${expected}, ИИ-ассистент бизнеса «BizGenie»`));
-      assert.match(p.system, new RegExp(`«Здравствуйте! Я ${expected}, ИИ-ассистент BizGenie\\.»`));
-      // Z17: the format example of point 7 — greeting and the question on separate lines.
-      assert.match(p.system, new RegExp(`например:\\nЗдравствуйте! Я ${expected}, ИИ-ассистент BizGenie\\.\\nЧем могу помочь\\?`));
+      // Z23: no greeting formula with a job title — the name may be used, «ИИ-ассистент» only in the identity line and the honest answer.
+      assert.doesNotMatch(p.system, /Здравствуйте! Я /);
+      assert.match(p.system, /назвать себя по имени можно/);
       assert.doesNotMatch(p.system, /\{assistant_name\}/);
     } finally { await f.pg.close(); }
   }
