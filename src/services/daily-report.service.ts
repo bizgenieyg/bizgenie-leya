@@ -122,11 +122,11 @@ export async function runTenantDailyReport(db: DatabaseClient, tenantId: string,
   // Messages of the report day (two days back covers any zone), grouped by dialog.
   const rows = await db.from('messages').select('conversation_id,from_me,body,created_at').eq('tenant_id', tenantId)
     .gte('created_at', new Date(now.getTime() - 72 * 3_600_000).toISOString()).order('created_at', { ascending: true }).limit(5000);check(rows.error);
-  const dialogs = new Map<string, Array<{ fromMe: boolean; text: string }>>();
+  const dialogs = new Map<string, Array<{ fromMe: boolean; text: string; at: string }>>();
   for (const row of rows.data ?? []) {
     if (typeof row.body !== 'string' || !row.body.trim() || localDay(new Date(String(row.created_at)), zone) !== due.reportDate) continue;
     const list = dialogs.get(String(row.conversation_id)) ?? [];
-    list.push({ fromMe: row.from_me === true, text: row.body.slice(0, 600) });
+    list.push({ fromMe: row.from_me === true, text: row.body.slice(0, 600), at: String(row.created_at) });
     dialogs.set(String(row.conversation_id), list);
   }
   // A dialog is a client's: at least one message from the client that day.
@@ -149,7 +149,21 @@ export async function runTenantDailyReport(db: DatabaseClient, tenantId: string,
   const { activeRules, rulesBlock } = await import('./owner-rules.service.js');
   const ownerRules = map?.source === 'sector' ? rulesBlock(await activeRules(db, tenantId)) : null;
   const mapBlock = map?.source === 'sector' ? `\n\nКАРТА СФЕРЫ:\n${map.text}${ownerRules ? `\n\nПРАВИЛА ВЛАДЕЛЬЦА:\n${ownerRules}` : ''}` : '';
-  const transcript = ids.map(id => `--- id: ${id}\n${dialogs.get(id)!.slice(-config.daily_report_dialog_messages).map(m => `${m.fromMe ? 'Ассистент' : 'Клиент'}: ${m.text}`).join('\n')}`).join('\n\n');
+  // Z23: a dialog that began before the report day is a continuation, not a first reply; a long dialog keeps its opening
+  // (the client's first message and the reply to it) so the sample the model quotes is really there.
+  const continued = new Set<string>();
+  for (const id of ids) {
+    const earlier = await db.from('messages').select('id').eq('tenant_id', tenantId).eq('conversation_id', id).lt('created_at', dialogs.get(id)![0]!.at).limit(1);check(earlier.error);
+    if (earlier.data?.length) continued.add(id);
+  }
+  const line = (m: { fromMe: boolean; text: string }) => `${m.fromMe ? 'Ассистент' : 'Клиент'}: ${m.text}`;
+  const shown = (list: Array<{ fromMe: boolean; text: string }>) => {
+    const limit = config.daily_report_dialog_messages;
+    if (list.length <= limit) return list.map(line).join('\n');
+    const head = limit >= 3 ? list.slice(0, 2) : [];
+    return [...head.map(line), '…', ...list.slice(-(limit - head.length)).map(line)].join('\n');
+  };
+  const transcript = ids.map(id => `--- id: ${id}${continued.has(id) ? ' (продолжение беседы прошлых дней)' : ''}\n${shown(dialogs.get(id)!)}`).join('\n\n');
   const model = ai === undefined ? meterAI(db, tenantId, createAIProvider(), { purpose: 'daily_review' }) : ai;
   let raw = '';
   try { raw = model ? (await model.generateReply({ systemPrompt: DAILY_REVIEW_PROMPT.replace('{language}', LANGUAGE_NAMES[config.owner_language] ?? config.owner_language), userMessage: `ФАКТЫ:\n${facts || '(нет)'}${mapBlock}\n\nДИАЛОГИ:\n${transcript}`, generation: { maxOutputTokens: 8192 } })).text : ''; }
@@ -186,7 +200,7 @@ export async function runTenantDailyReport(db: DatabaseClient, tenantId: string,
   // Z23: the quality of each dialog goes with the day's result (counted by code for the operator's weekly summary); the
   // two replies of a weak/bad dialog are kept apart for quality_samples_retention_days. The owner's report does not change.
   const meta = (id: string) => { const list = dialogs.get(id)!, first = list.find(m => !m.fromMe)?.text ?? '';
-    const lang = first.trim() ? languageOf(first) : null; return { client_turns: list.filter(m => !m.fromMe).length, language: ['he', 'ru', 'en'].includes(String(lang)) ? lang : null }; };
+    const lang = first.trim() ? languageOf(first) : null; return { client_turns: list.filter(m => !m.fromMe).length, new_dialog: !continued.has(id), language: ['he', 'ru', 'en'].includes(String(lang)) ? lang : null }; };
   const clean = (v: string | null, id: string) => v ? withoutPersonalData(v, namesOf(id)) || null : null;
   const samples = review.dialogs.filter(d => d.quality === 'weak' || d.quality === 'bad').map(d => ({ tenant_id: tenantId, conversation_id: d.id, report_date: due.reportDate,
     language: meta(d.id).language, quality: d.quality, issue: d.issue ?? 'other', client_text: clean(d.client_text, d.id), reply_text: clean(d.stop_reply, d.id) }));
@@ -246,14 +260,14 @@ export async function runPlatformQualityReport(db: DatabaseClient, provider: Wha
   return true;
 }
 
-type WeekDialog = { quality?: string | null; issue?: string | null; turn_excerpt?: string | null; client_turns?: number; language?: string | null };
+type WeekDialog = { quality?: string | null; issue?: string | null; turn_excerpt?: string | null; client_turns?: number; new_dialog?: boolean; language?: string | null };
 /** Z23: the lines of the weekly summary — per language: dialogs, dead ends right after the first reply, top-3 issues with excerpts. */
 export function qualityWeeklyLines(dialogs: WeekDialog[]): string[] {
   const lines: string[] = [];
   for (const lang of ['he', 'ru', 'en', null] as const) {
     const list = dialogs.filter(d => (d.language ?? null) === lang);
     if (!list.length) continue;
-    const deadEnd = list.filter(d => d.issue === 'dead_end_after_reply' && Number(d.client_turns) === 1).length;
+    const deadEnd = list.filter(d => d.issue === 'dead_end_after_reply' && d.new_dialog === true && Number(d.client_turns) === 1).length;
     const byIssue = new Map<string, WeekDialog[]>();
     for (const d of list) if (d.issue) byIssue.set(d.issue, [...(byIssue.get(d.issue) ?? []), d]);
     const top = [...byIssue.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0])).slice(0, 3);

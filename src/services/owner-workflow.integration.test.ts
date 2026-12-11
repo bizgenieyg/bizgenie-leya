@@ -1332,3 +1332,37 @@ test('Z23: the nightly review rates each dialog; a dead end after a bureaucratic
   assert.match(lines.join('\n'), /dead_end_after_reply: 1 — «שלום \[имя\]/);
   assert.match(lines.join('\n'), /^ru: бесед 1, оборвались после первого ответа 0 \(0%\)$/m);
 });
+
+test('Z23 review: a continued dialog is not a first-reply dead end; a long dialog keeps its opening for the model', async () => {
+  const { runTenantDailyReport, qualityWeeklyLines } = await import('./daily-report.service.js');
+  const g = await pgHarness();
+  await g.pg.query("insert into messages(conversation_id,tenant_id,from_me,body,msg_type,created_at) values($1,$2,false,'вчера','text','2026-10-20T10:00:00Z'),($1,$2,true,'ответ','text','2026-10-20T10:00:05Z'),($1,$2,false,'А сколько стоит?','text','2026-10-27T10:00:00Z'),($1,$2,true,'Чем могу помочь?','text','2026-10-27T10:00:05Z')", [g.conversationId, g.tenant]);
+  let seen = '';
+  const ai = { async generateReply(input: { userMessage: string }) { seen = input.userMessage;
+    return { text: JSON.stringify({ dialogs: [{ id: g.conversationId, summary: 'цена', outcome: 'lost', reason: 'silent', quality: 'bad', issue: 'dead_end_after_reply', turn_excerpt: 'Чем могу помочь?', client_text: 'А сколько стоит?', stop_reply: 'Чем могу помочь?' }], findings: [] }) }; } };
+  assert.equal(await runTenantDailyReport(g.db, g.tenant, 'session', g.provider, new Date('2026-10-28T07:05:00Z'), ai), 'sent');
+  assert.match(seen, /продолжение беседы/, 'the model is told the dialog began earlier');
+  const day = (await g.pg.query<{ dialogs: Array<Record<string, unknown>> }>('select dialogs from owner_daily_reports where tenant_id=$1', [g.tenant])).rows[0]!.dialogs[0]!;
+  assert.equal(day.new_dialog, false); assert.equal(day.client_turns, 1);
+  assert.equal(qualityWeeklyLines([day as never])[0], 'ru: бесед 1, оборвались после первого ответа 0 (0%)');
+  // A dialog longer than daily_report_dialog_messages: the client's first message and the reply to it stay in.
+  const h = await pgHarness();
+  await h.pg.query("update notification_settings set behavior = coalesce(behavior,'{}'::jsonb) || '{\"daily_report_dialog_messages\":4}' where tenant_id=$1", [h.tenant]);
+  const rows = Array.from({ length: 10 }, (_, i) => `($1,$2,${i % 2 === 1},'m${i}','text','2026-10-27T10:${String(i).padStart(2, '0')}:00Z')`).join(',');
+  await h.pg.query(`insert into messages(conversation_id,tenant_id,from_me,body,msg_type,created_at) values ${rows}`, [h.conversationId, h.tenant]);
+  let seenH = '';
+  const ai2 = { async generateReply(input: { userMessage: string }) { seenH = input.userMessage; return { text: JSON.stringify({ dialogs: [{ id: h.conversationId, summary: 'x', outcome: 'in_progress', quality: 'good' }], findings: [] }) }; } };
+  assert.equal(await runTenantDailyReport(h.db, h.tenant, 'session', h.provider, new Date('2026-10-28T07:05:00Z'), ai2), 'sent');
+  assert.match(seenH, /Клиент: m0\nАссистент: m1\n…\nКлиент: m8\nАссистент: m9/);
+  assert.doesNotMatch(seenH, /продолжение беседы/);
+});
+
+test('Z23 retention: old quality samples are deleted even for a tenant without a WhatsApp connection', async () => {
+  const { runEventJob } = await import('../workers/event-jobs.js');
+  const g = await pgHarness();
+  await g.pg.query('delete from whatsapp_instances where tenant_id=$1', [g.tenant]);
+  await g.pg.query("insert into dialog_quality_samples(tenant_id,conversation_id,report_date,quality,issue,created_at) values($1,$2,'2026-01-01','bad','other',now() - interval '91 days'),($1,$2,'2026-10-27','bad','other',now() - interval '10 days')", [g.tenant, g.conversationId]);
+  const job = (await g.pg.query<{ id: string }>("insert into scheduled_jobs(job_type,payload,scheduled_at,status) values('retention_sweep','{}','2026-10-28T00:00:00Z','sending') returning id")).rows[0]!;
+  await runEventJob(g.db, { id: job.id, tenant_id: null, job_type: 'retention_sweep', payload: {}, scheduled_at: '2026-10-28T00:00:00Z', status: 'sending' });
+  assert.deepEqual((await g.pg.query<{ report_date: string }>("select report_date::text from dialog_quality_samples where tenant_id=$1", [g.tenant])).rows.map(r => r.report_date), ['2026-10-27']);
+});

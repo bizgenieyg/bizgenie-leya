@@ -1,4 +1,4 @@
-import { MESSAGE_RETENTION_SWEEP_MS } from '../config/behavior.js';
+import { BEHAVIOR_DEFAULTS, MESSAGE_RETENTION_SWEEP_MS } from '../config/behavior.js';
 import type { DatabaseClient } from '../db/supabase.js';
 import { createWhatsAppProvider } from '../providers/whatsapp/index.js';
 import { nextQuietHoursEnd, isWithinQuietHours } from '../services/escalation.service.js';
@@ -140,13 +140,20 @@ async function runRetentionSweep(db: DatabaseClient, job: ScheduledJob, now: Dat
     try {
       await purgeExpiredMessages(db, row.tenant_id, behavior(settings).message_retention_days, now);
     } catch { console.error('message_retention_sweep_failed', { tenantId: row.tenant_id }); }
-    // Z23: the two replies of weak/bad dialogs, past quality_samples_retention_days.
-    const samplesCutoff = new Date(now.getTime() - Number(behavior(settings).quality_samples_retention_days) * 24 * 60 * 60_000).toISOString();
-    const samples = await db.from('dialog_quality_samples').delete().eq('tenant_id', row.tenant_id).lt('created_at', samplesCutoff);
-    if (samples.error) console.error('quality_samples_retention_sweep_failed', { tenantId: row.tenant_id });
     try {
       await purgeExpiredSimulatorMessages(db, row.tenant_id, behavior(settings).context_retention_hours, now);
     } catch { console.error('simulator_retention_sweep_failed', { tenantId: row.tenant_id }); }
+  }
+  // Z23: the replies of weak/bad dialogs, past quality_samples_retention_days — for every tenant that has them, connected
+  // to WhatsApp or not (a disconnected or deleted number must not keep them forever).
+  const sampleTenants = await db.from('dialog_quality_samples').select('tenant_id').limit(10000);
+  if (sampleTenants.error) console.error('quality_samples_retention_sweep_failed');
+  for (const tenantId of new Set((sampleTenants.data ?? []).map(r => String(r.tenant_id)))) {
+    let days: number;
+    try { days = Number(behavior(await loadOwnerSettings(db, tenantId)).quality_samples_retention_days); }
+    catch { days = Number(BEHAVIOR_DEFAULTS.quality_samples_retention_days); }
+    const samples = await db.from('dialog_quality_samples').delete().eq('tenant_id', tenantId).lt('created_at', new Date(now.getTime() - days * 24 * 60 * 60_000).toISOString());
+    if (samples.error) console.error('quality_samples_retention_sweep_failed', { tenantId });
   }
   const next = new Date(now.getTime() + MESSAGE_RETENTION_SWEEP_MS);
   const updated = await db.from('scheduled_jobs').update({ status: 'pending', scheduled_at: next.toISOString(), executed_at: now.toISOString(), error: null })
