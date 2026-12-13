@@ -71,7 +71,8 @@ export function parseReview(raw: string, ids: string[]): { ok: boolean; dialogs:
       quality, issue: poor ? (ISSUES.includes(d.issue as never) ? d.issue as Issue : 'other') : null,
       turn_excerpt: text(d.turn_excerpt, 200), client_text: text(d.client_text, 1000), stop_reply: text(d.stop_reply, 1000) };
   });
-  ok = ok && ids.length > 0 && ids.every(id => OUTCOMES.includes(byId.get(id)?.outcome as Outcome));
+  // Z23: a dialog without a valid quality is an incomplete review — retried, not saved as the day's result.
+  ok = ok && ids.length > 0 && ids.every(id => OUTCOMES.includes(byId.get(id)?.outcome as Outcome) && QUALITIES.includes(byId.get(id)?.quality as never));
   const known = new Set(ids);
   const findings = list('findings').filter(f => known.has(String(f.id))).slice(0, 20).map(f => ({ id: String(f.id), kind: FINDING_KINDS.includes(String(f.kind)) ? String(f.kind) : 'other',
     reply_excerpt: typeof f.reply_excerpt === 'string' ? f.reply_excerpt.slice(0, 500) : '', note: typeof f.note === 'string' ? f.note.slice(0, 500) : '' }));

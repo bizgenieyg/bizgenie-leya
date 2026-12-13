@@ -1041,7 +1041,7 @@ test('Z12: daily report at 09:00 local about yesterday — one line per client, 
   await g.pg.query("update clients set preferred_name='Анна' where id=$1", [g.clientId]);
   const ai = { async generateReply(input: { userMessage: string }) {
     assert.match(input.userMessage, /Клиент: Сколько стоит абонемент\?/);
-    return { text: JSON.stringify({ dialogs: [{ id: g.conversationId, summary: 'спрашивала абонемент', outcome: 'lost', reason: 'price' }], findings: [{ id: g.conversationId, kind: 'price_not_in_facts', reply_excerpt: 'Абонемент — 900 ₪.', note: 'цены нет в фактах' }] }) }; } };
+    return { text: JSON.stringify({ dialogs: [{ id: g.conversationId, summary: 'спрашивала абонемент', outcome: 'lost', quality: 'good', reason: 'price' }], findings: [{ id: g.conversationId, kind: 'price_not_in_facts', reply_excerpt: 'Абонемент — 900 ₪.', note: 'цены нет в фактах' }] }) }; } };
   assert.equal(await runTenantDailyReport(g.db, g.tenant, 'session', g.provider, new Date('2026-10-28T05:00:00Z'), ai), 'skipped', '07:00 local — not yet');
   assert.equal(await runTenantDailyReport(g.db, g.tenant, 'session', g.provider, new Date('2026-10-28T07:05:00Z'), ai), 'sent'); await settleAllOutboundQueues();
   const report = g.sent.find(m => m.chatId === reports)!;
@@ -1060,7 +1060,7 @@ test('Z22 review: the sector map conflict check gets the owner\'s rules with the
   await g.pg.query("insert into owner_rules(tenant_id,number,text,source) values($1,1,'Город не спрашивай.','cabinet')", [g.tenant]);
   await g.pg.query("insert into messages(conversation_id,tenant_id,from_me,body,msg_type,created_at) values($1,$2,false,'Сколько стоит?','text','2026-10-27T10:00:00Z')", [g.conversationId, g.tenant]);
   let seen = '';
-  const ai = { async generateReply(input: { userMessage: string }) { seen = input.userMessage; return { text: JSON.stringify({ dialogs: [{ id: g.conversationId, summary: 'цена', outcome: 'info_only' }], findings: [] }) }; } };
+  const ai = { async generateReply(input: { userMessage: string }) { seen = input.userMessage; return { text: JSON.stringify({ dialogs: [{ id: g.conversationId, summary: 'цена', outcome: 'info_only', quality: 'good' }], findings: [] }) }; } };
   assert.equal(await runTenantDailyReport(g.db, g.tenant, 'session', g.provider, new Date('2026-10-28T07:05:00Z'), ai), 'sent'); await settleAllOutboundQueues();
   assert.match(seen, /КАРТА СФЕРЫ:\nКарта\.[\s\S]*ПРАВИЛА ВЛАДЕЛЬЦА:\n1\. Город не спрашивай\./);
 });
@@ -1077,7 +1077,7 @@ test('Z12 review: a failed review is not sent as a report and is tried again; a 
   await settleAllOutboundQueues();
   assert.equal(h.sent.filter(m => m.chatId === reports).length, 0, 'no «информация» report out of a failure');
   // A crash (thrown error) after the claim: the day is free again after the lease.
-  const crash = { async generateReply() { return { text: JSON.stringify({ dialogs: [{ id: h.conversationId, summary: 'цена', outcome: 'info_only' }], findings: [] }) }; } };
+  const crash = { async generateReply() { return { text: JSON.stringify({ dialogs: [{ id: h.conversationId, summary: 'цена', outcome: 'info_only', quality: 'good' }], findings: [] }) }; } };
   assert.equal(await runTenantDailyReport(h.db, h.tenant, 'session', h.provider, later(2), crash), 'sent', 'third attempt succeeds'); await settleAllOutboundQueues();
   assert.equal(h.sent.filter(m => m.chatId === reports).length, 1);
   const g = await pgHarness();
@@ -1103,7 +1103,7 @@ test('Z12 review: findings reach the operator without the client\'s name, phone,
   await (await import('./runtime-settings.service.js')).saveRuntimeSettings(h.db, h.tenant, { owner_language: 'he' });
   await h.pg.query("insert into messages(conversation_id,tenant_id,from_me,body,msg_type,created_at) values($1,$2,false,'Перезвоните','text','2026-10-27T10:00:00Z')", [h.conversationId, h.tenant]);
   const prompts: string[] = [];
-  const ai = { async generateReply(input: { systemPrompt: string }) { prompts.push(input.systemPrompt); return { text: JSON.stringify({ dialogs: [{ id: h.conversationId, summary: 'звонок', outcome: 'in_progress' }],
+  const ai = { async generateReply(input: { systemPrompt: string }) { prompts.push(input.systemPrompt); return { text: JSON.stringify({ dialogs: [{ id: h.conversationId, summary: 'звонок', outcome: 'in_progress', quality: 'good' }],
     findings: [{ id: h.conversationId, kind: 'promise_for_owner', reply_excerpt: 'Анна, Юрий перезвонит вам на 0501234567 в 14:00', note: 'Anna Cohen: время обещано' }] }) }; } };
   assert.equal(await runTenantDailyReport(h.db, h.tenant, 'session', h.provider, new Date('2026-10-28T07:05:00Z'), ai), 'sent');
   const row = (await h.pg.query<{ reply_excerpt: string; note: string }>('select reply_excerpt,note from quality_findings')).rows[0]!;

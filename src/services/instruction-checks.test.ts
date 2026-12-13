@@ -99,7 +99,9 @@ test('Z12: the daily review — every dialog once, unknown values safe; the repo
   assert.equal(parseReview('not json', ['a']).dialogs[0]!.outcome, 'info_only');
   assert.equal(parseReview('{"dialogs":[],"findings":[]}', ['a']).ok, false, 'an empty review is not a success');
   assert.equal(parseReview('{"dialogs":[{"id":"a","outcome":"maybe"}]}', ['a']).ok, false);
-  assert.equal(parseReview('{"dialogs":[{"id":"a","outcome":"info_only"}]}', ['a']).ok, true);
+  assert.equal(parseReview('{"dialogs":[{"id":"a","outcome":"info_only","quality":"good"}]}', ['a']).ok, true);
+  assert.equal(parseReview('{"dialogs":[{"id":"a","outcome":"info_only"}]}', ['a']).ok, false, 'Z23: no quality — the review is incomplete and retried');
+  assert.equal(parseReview('{"dialogs":[{"id":"a","outcome":"info_only","quality":"so-so"}]}', ['a']).ok, false);
   const settings = { time_zone: 'Asia/Jerusalem' } as never;
   assert.equal(reportDue(settings, new Date('2026-10-28T05:30:00Z')), null, '07:30 local — not yet');
   assert.deepEqual(reportDue(settings, new Date('2026-10-28T07:05:00Z')), { reportDate: '2026-10-27' });
