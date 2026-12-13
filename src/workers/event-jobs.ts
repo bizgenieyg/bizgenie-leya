@@ -146,9 +146,16 @@ async function runRetentionSweep(db: DatabaseClient, job: ScheduledJob, now: Dat
   }
   // Z23: the replies of weak/bad dialogs, past quality_samples_retention_days — for every tenant that has them, connected
   // to WhatsApp or not (a disconnected or deleted number must not keep them forever).
-  const sampleTenants = await db.from('dialog_quality_samples').select('tenant_id').limit(10000);
-  if (sampleTenants.error) console.error('quality_samples_retention_sweep_failed');
-  for (const tenantId of new Set((sampleTenants.data ?? []).map(r => String(r.tenant_id)))) {
+  const tenantIds: string[] = [];
+  for (let after = '00000000-0000-0000-0000-000000000000'; ;) {
+    const page = await db.from('tenants').select('id').gt('id', after).order('id', { ascending: true }).limit(1000);
+    if (page.error) { console.error('quality_samples_retention_sweep_failed'); break; }
+    const ids = (page.data ?? []).map(t => String(t.id));
+    tenantIds.push(...ids);
+    if (ids.length < 1000) break;
+    after = ids.at(-1)!;
+  }
+  for (const tenantId of tenantIds) {
     let days: number;
     try { days = Number(behavior(await loadOwnerSettings(db, tenantId)).quality_samples_retention_days); }
     catch { days = Number(BEHAVIOR_DEFAULTS.quality_samples_retention_days); }

@@ -151,8 +151,10 @@ export async function runTenantDailyReport(db: DatabaseClient, tenantId: string,
   const mapBlock = map?.source === 'sector' ? `\n\nКАРТА СФЕРЫ:\n${map.text}${ownerRules ? `\n\nПРАВИЛА ВЛАДЕЛЬЦА:\n${ownerRules}` : ''}` : '';
   // Z23: a dialog that began before the report day is a continuation, not a first reply; a long dialog keeps its opening
   // (the client's first message and the reply to it) so the sample the model quotes is really there.
-  const continued = new Set<string>();
-  for (const id of ids) {
+  // The conversation's own start counts too: older messages may already be gone by message_retention_days.
+  const started = await db.from('conversations').select('id,created_at').eq('tenant_id', tenantId).in('id', ids);check(started.error);
+  const continued = new Set<string>((started.data ?? []).filter(c => localDay(new Date(String(c.created_at)), zone) < due.reportDate).map(c => String(c.id)));
+  for (const id of ids.filter(i => !continued.has(i))) {
     const earlier = await db.from('messages').select('id').eq('tenant_id', tenantId).eq('conversation_id', id).lt('created_at', dialogs.get(id)![0]!.at).limit(1);check(earlier.error);
     if (earlier.data?.length) continued.add(id);
   }

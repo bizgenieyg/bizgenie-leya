@@ -1354,6 +1354,15 @@ test('Z23 review: a continued dialog is not a first-reply dead end; a long dialo
   const ai2 = { async generateReply(input: { userMessage: string }) { seenH = input.userMessage; return { text: JSON.stringify({ dialogs: [{ id: h.conversationId, summary: 'x', outcome: 'in_progress', quality: 'good' }], findings: [] }) }; } };
   assert.equal(await runTenantDailyReport(h.db, h.tenant, 'session', h.provider, new Date('2026-10-28T07:05:00Z'), ai2), 'sent');
   assert.match(seenH, /Клиент: m0\nАссистент: m1\n…\nКлиент: m8\nАссистент: m9/);
+  // Older messages already gone by retention: the conversation's own start still marks the continuation.
+  const k = await pgHarness();
+  await k.pg.query("update conversations set created_at='2026-09-01T10:00:00Z' where id=$1", [k.conversationId]);
+  await k.pg.query("insert into messages(conversation_id,tenant_id,from_me,body,msg_type,created_at) values($1,$2,false,'А сколько стоит?','text','2026-10-27T10:00:00Z'),($1,$2,true,'Чем могу помочь?','text','2026-10-27T10:00:05Z')", [k.conversationId, k.tenant]);
+  let seenK = '';
+  const ai3 = { async generateReply(input: { userMessage: string }) { seenK = input.userMessage; return { text: JSON.stringify({ dialogs: [{ id: k.conversationId, summary: 'x', outcome: 'lost', reason: 'silent', quality: 'bad', issue: 'dead_end_after_reply', turn_excerpt: 'x' }], findings: [] }) }; } };
+  assert.equal(await runTenantDailyReport(k.db, k.tenant, 'session', k.provider, new Date('2026-10-28T07:05:00Z'), ai3), 'sent');
+  assert.match(seenK, /продолжение беседы/);
+  assert.equal((await k.pg.query<{ dialogs: Array<Record<string, unknown>> }>('select dialogs from owner_daily_reports where tenant_id=$1', [k.tenant])).rows[0]!.dialogs[0]!.new_dialog, false);
   assert.doesNotMatch(seenH, /продолжение беседы/);
 });
 

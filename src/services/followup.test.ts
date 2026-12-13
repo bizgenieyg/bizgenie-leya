@@ -97,4 +97,6 @@ test('Z23 weekly proposal input: the business\'s weak replies go in; core failur
   const input = weeklyInput([{ outcome: 'lost', reason: 'price', summary: 'дорого' }, { issue: 'own_opinion', turn_excerpt: 'Звучит очень интересно!' }, { issue: 'bureaucratic', turn_excerpt: 'канцелярит' }])!;
   assert.match(input, /- price: дорого/); assert.match(input, /own_opinion.*Звучит очень интересно/);
   assert.doesNotMatch(input, /канцелярит/);
+  // A client lost right after a core dead-end greeting is not this business's reason either.
+  assert.equal(weeklyInput([{ outcome: 'lost', reason: 'silent', summary: 'поздоровался и замолчал', issue: 'dead_end_after_reply', turn_excerpt: 'Чем могу помочь?' }]), null);
 });

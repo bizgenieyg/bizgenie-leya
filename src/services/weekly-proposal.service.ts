@@ -48,8 +48,10 @@ const CORE_ISSUES = ['dead_end_after_reply', 'bureaucratic'];
 type WeekDialog = { outcome?: string; reason?: string | null; summary?: string; issue?: string | null; turn_excerpt?: string | null };
 /** The model's input: why clients left, and the week's weak replies of this business (core failures go only to the operator). Empty — null. */
 export function weeklyInput(week: WeekDialog[]): string | null {
-  const lost = week.filter(d => d.outcome === 'lost').slice(0, 40);
-  const issues = week.filter(d => d.issue && !CORE_ISSUES.includes(d.issue) && d.turn_excerpt).slice(0, 20);
+  const coreFailure = (d: WeekDialog) => !!d.issue && CORE_ISSUES.includes(d.issue);
+  // A client lost to a core failure (a dead-end greeting) is the operator's, not a rule for this business.
+  const lost = week.filter(d => d.outcome === 'lost' && !coreFailure(d)).slice(0, 40);
+  const issues = week.filter(d => d.issue && !coreFailure(d) && d.turn_excerpt).slice(0, 20);
   const lines = [...lost.map(d => `- ${d.reason ?? 'other'}: ${String(d.summary ?? '').slice(0, 120)}`), ...issues.map(d => `- ответ ассистента (${d.issue}): «${String(d.turn_excerpt).slice(0, 200)}»`)];
   return lines.length ? lines.join('\n') : null;
 }
