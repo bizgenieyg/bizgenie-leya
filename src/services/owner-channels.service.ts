@@ -39,7 +39,8 @@ type Deps = { send: (session: string, chatId: string, text: string, dedupeKey: s
 export const channelLanguage = ownerLanguage;
 export function hintAllowed(settings: OwnerSettings, now: Date): boolean {
   const hour = Number(zonedDateTimeFormat('en-GB', {hour:'2-digit', hourCycle:'h23'}, settings.time_zone ?? DEFAULT_TIME_ZONE).format(now));
-  return hour >= 9 && hour < 21 && !isWithinQuietHours(settings,now);
+  const config=behavior(settings);
+  return hour >= config.owner_hint_start_hour && hour < config.owner_hint_end_hour && !isWithinQuietHours(settings,now);
 }
 async function assistantName(db: DatabaseClient, tenantId: string): Promise<string> {
   const row = await db.from('assistant_profiles').select('assistant_name').eq('tenant_id', tenantId).maybeSingle();
@@ -131,7 +132,7 @@ export async function ensureAllOwnerChannels(db: DatabaseClient, providerFor: ()
 
 /** Z15/Z16: the welcome for owner groups that have not had it (the hourly job). */
 export async function sendPendingHints(db: DatabaseClient, providerFor: () => WhatsAppProvider): Promise<void> {
-  const rows = await db.from('owner_channels').select('tenant_id,chat_id,topic').eq('status', 'active').is('hint_sent_at', null).limit(50);
+  const rows = await db.from('owner_channels').select('tenant_id,chat_id,topic').eq('status', 'active').is('hint_sent_at', null);
   if (rows.error) throw new Error('Owner channel lookup failed');
   const { enqueueMessage } = await import('../workers/outbound-queue.js');
   for (const row of rows.data ?? []) {
@@ -233,7 +234,6 @@ export async function ownerChannelTopic(db: DatabaseClient, tenantId: string, ch
 
 /** Z10: a new owner language or assistant name renames the existing groups (PUT subject). */
 export async function renameOwnerChannels(db: DatabaseClient, provider: WhatsAppProvider, tenantId: string, session: string): Promise<void> {
-
   const rows = await db.from('owner_channels').select('topic,chat_id').eq('tenant_id', tenantId).eq('status', 'active');
   if (rows.error) throw new Error('Owner channel lookup failed');
   if (!rows.data?.length) return;

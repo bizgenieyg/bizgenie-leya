@@ -112,6 +112,8 @@ export function validateRuntimePatch(input:Record<string,unknown>) {
   else if(key==='sector_weekly_weekday')behaviorPatch[key]=integer(key,value,0,6);
   else if(key==='sector_weekly_hour')behaviorPatch[key]=integer(key,value,0,23);
   else if(key==='quality_weekly_weekday')behaviorPatch[key]=integer(key,value,0,6);
+  else if(key==='owner_hint_start_hour')behaviorPatch[key]=integer(key,value,0,23);
+  else if(key==='owner_hint_end_hour')behaviorPatch[key]=integer(key,value,1,24);
   else if(key==='quality_weekly_hour')behaviorPatch[key]=integer(key,value,0,23);
   else if(key==='quality_samples_retention_days')behaviorPatch[key]=integer(key,value,1,365);
   else if(key==='followup_delay_hours')behaviorPatch[key]=integer(key,value,1,168);
@@ -252,6 +254,7 @@ export async function saveRuntimeSettings(db:DatabaseClient,tenantId:string,inpu
  // hours (isWithinQuietHours), so saving them clears it; exceptions keep working on top.
  if(quiet){patch.notification.quiet_hours_start=quiet_hours_start??null;patch.notification.quiet_hours_end=quiet_hours_end??null;patch.behaviorPatch.weekly_schedule=null;}
  const merged={...behavior(existing),...patch.behaviorPatch};
+ if(merged.owner_hint_start_hour>=merged.owner_hint_end_hour)throw new HttpError(400,'Invalid owner hint hours');
  if(Number(merged.knowledge_chunk_overlap)>=Number(merged.knowledge_chunk_characters))throw new HttpError(400,'Knowledge chunk overlap must be smaller than chunk size');
  if(Number(merged.escalation_close_minutes)<=Number(merged.escalation_remind_minutes))throw new HttpError(400,'Close timeout must exceed reminder timeout');
  if(Number(merged.outbound_typing_min_seconds)>Number(merged.outbound_typing_max_seconds)||

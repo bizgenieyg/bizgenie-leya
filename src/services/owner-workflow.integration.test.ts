@@ -1402,6 +1402,7 @@ test('Z23.1 owner language and daytime hints respect local quiet hours',async()=
  const {hintAllowed,channelLanguage}=await import('./owner-channels.service.js');
  const h=await pgHarness();
  const settings={...h.settings,mode:'mute_all',time_zone:'Asia/Jerusalem',behavior:{cabinet_language:'ru'},quiet_hours_start:'12:00',quiet_hours_end:'14:00'};
+ assert.equal(hintAllowed({...settings,behavior:{owner_hint_start_hour:11}},new Date(Date.UTC(2026,11,24,8))),false);
  assert.equal(channelLanguage(settings),'ru');
  assert.equal(channelLanguage({...settings,behavior:{cabinet_language:'he'}}),'he');
  assert.equal(channelLanguage({...settings,behavior:{cabinet_language:'he',owner_language:'en'}}),'en');
