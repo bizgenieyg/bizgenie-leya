@@ -131,7 +131,8 @@ export async function answerByInstruction(turn: InstructionTurn): Promise<Instru
     `=== ФАКТЫ ===\n${facts || '(фактов пока нет)'}`,
     ...(demo.key && demoText ? [`=== РЕЖИМ ПОКАЗА (${demo.key}) ===\n${demoText}`] : []),
     `=== СЕЙЧАС ===\n${momentBlock(turn, ownerName)}`,
-    ...(LANGUAGE_NAMES[language] ? [`=== ЯЗЫК ОТВЕТА ===\nПоследнее сообщение клиента — ${LANGUAGE_NAMES[language]}. Весь ответ — на этом языке.`] : []),
+    `Язык владельца — ${LANGUAGE_NAMES[config.owner_language]}. Вопросы ASK_OWNER, значения полей REQUEST и карточку пиши на языке владельца, сохраняя технические ключи и тип заявки. Цитаты клиента оставь в оригинале с переводом рядом.`,
+    ...(LANGUAGE_NAMES[language] ? [`=== ЯЗЫК ОТВЕТА ===\nПоследнее сообщение клиента — ${LANGUAGE_NAMES[language]}. Весь ответ клиенту — на этом языке.`] : []),
   ].join('\n\n');
   const history = turn.memory.slice(0, -1).map(m => ({ role: m.fromMe ? 'assistant' as const : 'user' as const, text: m.text }));
   const ask = async () => parseLabels((await turn.model.generateReply({ systemPrompt: systemPrompt(), userMessage: text, history,

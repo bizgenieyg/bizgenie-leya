@@ -11,9 +11,15 @@ import { invalidateTenantRouting } from './tenant.service.js';
 import { isTemplateKey, SIMULATOR_SUGGESTIONS } from '../config/instruction-templates.js';
 import { activeInstructionFor, resolveTemplate } from './instructions.service.js';
 import { DISCOVERY_MAX_CHARS, DISCOVERY_MAX_QUESTIONS, discoveryQuestions } from '../config/discovery.js';
+export function ownerLanguage(settings?: Pick<OwnerSettings,'behavior'>):string {
+ const values=settings?.behavior;
+ for(const language of [values?.owner_language,values?.cabinet_language])
+   if(language==='he'||language==='ru'||language==='en')return language;
+ return BEHAVIOR_DEFAULTS.owner_language;
+}
 export function behavior(settings:OwnerSettings) {
  const stored=settings.behavior&&typeof settings.behavior==='object'&&!Array.isArray(settings.behavior)?settings.behavior:{};
- return Object.fromEntries(Object.entries(BEHAVIOR_DEFAULTS).map(([key,fallback])=>[key,stored[key]??fallback])) as typeof BEHAVIOR_DEFAULTS;
+ return Object.fromEntries(Object.entries(BEHAVIOR_DEFAULTS).map(([key,fallback])=>[key,key==='owner_language'?ownerLanguage(settings):stored[key]??fallback])) as typeof BEHAVIOR_DEFAULTS;
 }
 export function templates(settings:OwnerSettings){
  const stored=settings.templates&&typeof settings.templates==='object'?settings.templates:{};
