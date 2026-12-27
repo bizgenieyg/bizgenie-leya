@@ -1,12 +1,10 @@
-import { BEHAVIOR_DEFAULTS } from '../config/behavior.js';
 import { behavior } from './runtime-settings.service.js';
 import { activeElapsedMs } from './escalation.service.js';
 import { renderGreeting, renderText } from "./templates.service.js";
 import { languageOf } from "./templates.service.js";
 import { enqueueMessage, outboundIdsForProviderId, type OutboundKind } from '../workers/outbound-queue.js';
 import type { AIProvider } from "../providers/ai/ai-provider.interface.js";
-import { translateOwnerAnswer } from "./ai-fallback.service.js";
-import { classifyOwnerReply, composeOwnerForward, learnOwnerAnswer } from './owner-forward.service.js';
+import { TranslationFailed, classifyOwnerReply, composeOwnerForward, learnOwnerAnswer } from './owner-forward.service.js';
 import { clientIsLeaving } from '../config/roles.js';
 import { loadContext } from "./context.service.js";
 import { handleSuggestionReply } from "./knowledge-suggestions.service.js";
@@ -14,7 +12,7 @@ import { formatPhone, storedPhone } from "../utils/whatsapp-id.js";
 import { loadClientProfile } from "./client-profile.service.js";
 import { randomUUID } from "node:crypto";
 import { meterAI } from "./metered-providers.js";
-import { createAIProvider } from "../providers/ai/index.js";
+import { createAIProvider, createModelProvider } from "../providers/ai/index.js";
 import type { DatabaseClient } from '../db/supabase.js';
 import type { WhatsAppProvider } from '../providers/whatsapp/whatsapp-provider.interface.js';
 import { allowedRecipient, ownerIdentityField, readSessionIdentity } from '../utils/incoming-policy.js';
@@ -61,8 +59,10 @@ async function sendClient(db:DatabaseClient,provider:WhatsAppProvider,e:Escalati
 }
 /** The exact client text for an owner answer; shared by real delivery and the simulator. Z12: «Уточнила у … насчёт …: «ответ дословно»» + a short follow-up. */
 export async function composeOwnerAnswer(db:DatabaseClient,tenantId:string,input:{question:string;answer:string;language:string;introduced:boolean},settings:OwnerSettings,ai?:AIProvider|null):Promise<string> {
-  const answer=(settings.translate_owner_answer ?? BEHAVIOR_DEFAULTS.translate_owner_answer) ? await translateOwnerAnswer(input.language,input.answer,ai) : input.answer;
-  return withoutRepeatedIntroduction(await composeOwnerForward(db,tenantId,{question:input.question,answer,language:input.language},settings,ai?meterAI(db,tenantId,ai,{purpose:'owner_answer_forward'}):null),input.introduced);
+  const backup=behavior(settings).reply_fallback_model;
+  const metered=(provider?:AIProvider|null)=>meterAI(db,tenantId,provider??null,{purpose:'owner_answer_forward'});
+  const text=await composeOwnerForward(db,tenantId,input,settings,metered(ai),backup?metered(createModelProvider(backup)):null);
+  return withoutRepeatedIntroduction(text,input.introduced);
 }
 /** Z12: questions of the conversation still waiting for the owner — the reply prompt's «ждёшь ответа на». */
 export async function openQuestionsFor(db:DatabaseClient,tenantId:string,conversationId:string):Promise<string[]>{
@@ -321,6 +321,10 @@ export async function handleOwnerMessage(db:DatabaseClient,provider:WhatsAppProv
     }else if(['нет','no','לא'].includes(command)){await patch(db,learned,{learning_state:'declined'});}
     return true;
   }
+  const warnQuote=async(key:string)=>{
+    await sendReply(renderText(settings,key,behavior(settings).owner_language),`quote:${inboundMessageId??Date.now()}:${key}`);
+    return true;
+  };
   const e=await byIds('owner_message_ids');
   if(!e){
     // Z15: a quote of «Ответ BizGenie: …» — to the same request and to the operator again.
@@ -330,6 +334,7 @@ export async function handleOwnerMessage(db:DatabaseClient,provider:WhatsAppProv
     // Z15: a quote of the assistant's answer to a client — a correction: a rule first (BizGenie only if a rule cannot fix it).
     const answered=await assistantAnswer(db,tenantId,quoted);
     if(answered)await understandInChat(db,tenantId,settings,text,inboundMessageId??null,sendReply,options.ruleAI,answered);
+    else if(isBusinessOwner(from,await loadOwnerSettings(db,tenantId))) return warnQuote('owner.quote_missing');
     return true;
   }
   if(['беру на себя','пауза','продолжить'].includes(command)) {
@@ -338,7 +343,7 @@ export async function handleOwnerMessage(db:DatabaseClient,provider:WhatsAppProv
     if(!paused) await rescheduleTenantEscalationTimeouts(db,tenantId,settings,new Date());
     await send(db,tenantId,provider,session,reply,paused?renderText(settings,'owner.owner_reply_22',behavior(settings).owner_language):renderText(settings,'owner.owner_reply_23',behavior(settings).owner_language));return true;
   }
-  if(e.status!=='pending') return true;
+  if(e.status!=='pending') return warnQuote('owner.quote_closed');
   // Z12: a postponement («позже», «завтра отвечу») — nothing to the client, the question stays open.
   if(await classifyOwnerReply(e.question,text,ai?meterAI(db,tenantId,ai,{purpose:'owner_reply_classification'}):null)==='DEFER') {await send(db,tenantId,provider,session,reply,renderText(settings,'owner.owner_reply_24',behavior(settings).owner_language));return true;}
   if(settings.auto_replies_paused||await conversationPaused(db,tenantId,e.conversation_id,settings)){
@@ -350,9 +355,9 @@ export async function handleOwnerMessage(db:DatabaseClient,provider:WhatsAppProv
   const last=await db.from('messages').select('body').eq('tenant_id',tenantId).eq('conversation_id',e.conversation_id).eq('from_me',false).order('created_at',{ascending:false}).limit(1);check(last.error);
   if(typeof last.data?.[0]?.body==='string'&&clientIsLeaving(last.data[0].body)){
     if(!await claim(db,e,'pending','client_left')) return true;
-    await patch(db,e,{answer,closed_at:new Date().toISOString(),learning_state:'saved'});
+    await patch(db,e,{answer,closed_at:new Date().toISOString()});
     await cancelEscalationTimeout(db,e);
-    await learnOwnerAnswer(db,tenantId,settings,{question:e.question,answer});
+    if(await learnOwnerAnswer(db,tenantId,settings,{question:e.question,answer}))await patch(db,e,{learning_state:'saved'});
     await sendReply(renderText(settings,'owner.client_left',behavior(settings).owner_language),`escalation:${e.id}:client_left`);
     return true;
   }
@@ -361,7 +366,7 @@ export async function handleOwnerMessage(db:DatabaseClient,provider:WhatsAppProv
     if(!await claim(db,e,'pending','answered')) return true;
     await patch(db,e,{answer});
     await cancelEscalationTimeout(db,e);
-    await deliverBatchIfReady(db,provider,e,settings,ai,false,inboundMessageId);
+    await deliverBatchIfReady(db,provider,e,settings,ai,false,inboundMessageId,reply);
     return true;
   }
   if(!await claim(db,e,'pending','delivering')) return true;
@@ -374,7 +379,11 @@ export async function handleOwnerMessage(db:DatabaseClient,provider:WhatsAppProv
     await cancelEscalationTimeout(db,e);
     // Z12: no «Запомнить на будущее?» — the answer becomes a fact once it reaches the client (onOwnerAnswerDeliveryOutcome).
     const route=await db.from('conversations').update({routed_agent:null,route_selected_at:null}).eq('tenant_id',tenantId).eq('id',e.conversation_id);check(route.error);
-  } catch {
+  } catch (error) {
+    if(error instanceof TranslationFailed){
+      await patch(db,e,{status:'pending',answer:null});
+      return warnQuote('owner.translation_failed');
+    }
     await patch(db,e,{status:'delivery_uncertain'});
     await cancelEscalationTimeout(db,e);
     console.error('escalation_client_delivery_uncertain',{tenantId,escalationId:e.id});
@@ -389,7 +398,7 @@ const OPEN=['queued','notifying','pending','reminding'];
  * is still open; `partial` (reminder deadline passed) sends what is answered plus a note that the
  * rest is still being checked. The lowest-position answered row acts as the delivery lock.
  */
-async function deliverBatchIfReady(db:DatabaseClient,provider:WhatsAppProvider,e:Escalation,settings:OwnerSettings,ai:AIProvider|null|undefined,partial:boolean,inboundMessageId?:string|null):Promise<boolean>{
+async function deliverBatchIfReady(db:DatabaseClient,provider:WhatsAppProvider,e:Escalation,settings:OwnerSettings,ai:AIProvider|null|undefined,partial:boolean,inboundMessageId?:string|null,reply?:string):Promise<boolean>{
   const siblings=await db.from('escalations').select('*').eq('tenant_id',e.tenant_id).eq('batch_id',e.batch_id!).order('batch_position',{ascending:true});check(siblings.error);
   const rows=(siblings.data??[]) as Escalation[];
   const answered=rows.filter(row=>row.status==='answered'&&row.answer);
@@ -410,7 +419,16 @@ async function deliverBatchIfReady(db:DatabaseClient,provider:WhatsAppProvider,e
     for(const row of group){await patch(db,row,{status:'delivered',client_message_id:id,delivered_at:new Date().toISOString()});await cancelEscalationTimeout(db,row);}
     if(!open.length){const route=await db.from('conversations').update({routed_agent:null,route_selected_at:null}).eq('tenant_id',lock.tenant_id).eq('id',lock.conversation_id);check(route.error);}
     return true;
-  }catch{
+  }catch(error){
+    if(error instanceof TranslationFailed){
+      for(const row of group){
+        await patch(db,row,{status:'pending',answer:null});
+        await scheduleEscalationTimeout(db,row,settings);
+      }
+      const to=reply??await ownerChat(db,provider,e.tenant_id,e.session,settings,'needs_answer');
+      if(ownerChatAllowed(to))await send(db,e.tenant_id,provider,e.session,to,renderText(settings,'owner.translation_failed',behavior(settings).owner_language));
+      return false;
+    }
     for(const row of group)await patch(db,row,{status:'delivery_uncertain'});
     console.error('escalation_client_delivery_uncertain',{tenantId:lock.tenant_id,escalationId:lock.id});
     return false;
@@ -422,12 +440,13 @@ export async function onOwnerAnswerDeliveryOutcome(db:DatabaseClient,provider:Wh
   const found=await db.from('escalations').select('*').eq('tenant_id',row.tenant_id).eq('client_message_id',row.id).eq('status','delivered');check(found.error);
   const delivered=(found.data??[]) as Escalation[];if(!delivered.length)return;
   // Sent: each Q/A pair is only *considered* for the knowledge base; the owner sees it in the next summary.
-  // Z12 (as chef-bot learned answers): sent — each owner answer is an active fact at once, no suggestion or «Запомнить?».
   if(outcome==='sent'){
     const settings=await loadOwnerSettings(db,row.tenant_id);
     for(const e of delivered){
-      const claimed=await db.from('escalations').update({learning_state:'saved'}).eq('tenant_id',e.tenant_id).eq('id',e.id).neq('learning_state','saved').select('id');check(claimed.error);
-      if(claimed.data?.length&&e.answer&&!e.model_unavailable)await learnOwnerAnswer(db,row.tenant_id,settings,{question:e.question,answer:e.answer});
+      const claimed=await db.from('escalations').update({learning_state:'prompting'}).eq('tenant_id',e.tenant_id).eq('id',e.id).eq('learning_state','none').select('id');check(claimed.error);
+      if(!claimed.data?.length)continue;
+      const saved=e.answer&&!e.model_unavailable&&await learnOwnerAnswer(db,row.tenant_id,settings,{question:e.question,answer:e.answer});
+      await patch(db,e,{learning_state:saved?'saved':'declined'});
     }
     return;
   }

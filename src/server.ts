@@ -33,8 +33,9 @@ app.use(
   }),
 );
 
+const buildCommit:string = process.env.NODE_ENV==='development' || __filename.endsWith('.ts') ? 'dev' : require('./version.json').commit;
 app.get("/health", (_request, response) => {
-  response.status(200).json({ status: "ok" });
+  response.status(200).json({ status: "ok", commit: buildCommit });
 });
 app.get('/health/deep', requireAdmin, async (_request, response) => {
   const health = await deepHealth();

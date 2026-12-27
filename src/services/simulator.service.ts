@@ -20,7 +20,7 @@ import { HttpError } from '../utils/http-error.js';
 import { allowedRecipient } from '../utils/incoming-policy.js';
 
 /** Dialogue trace for evaluations (stage and intent after the turn, whether a request was created). */
-export interface SimulationTrace { stage: string; intent: string; request: boolean; client_turns: number; discovery_asked: string[]; labels?: string[]; requestFields?: { type: string; fields: Record<string, string> } }
+export interface SimulationTrace { ownerQuestions?:string[]; stage: string; intent: string; request: boolean; client_turns: number; discovery_asked: string[]; labels?: string[]; requestFields?: { type: string; fields: Record<string, string> } }
 export type SimulationResult = PipelineResult & { trace?: SimulationTrace };
 /**
  * Evaluation-only options (never exposed through the HTTP route): skip the simulator rate limit,
@@ -81,6 +81,7 @@ export async function simulateCustomerMessage(db: DatabaseClient, tenantId: stri
       from_me: true, body: reply, created_at: now.toISOString() });
     if (saved.error) throw new HttpError(500, 'Could not save simulator reply');
   };
+  const ownerQuestions:string[]=[];
   const sink: PipelineSink = {
     mode: 'simulation',
     // Evaluation only: the seeded WhatsApp history of a first contact, exactly like loadChatHistory in WhatsApp.
@@ -96,7 +97,8 @@ export async function simulateCustomerMessage(db: DatabaseClient, tenantId: stri
     afterAdmission: async () => {},
     sendToClient: async reply => { sentReply = reply; return null; },
     persistAssistantMessage: async answer => { await saveReply(answer); },
-    createEscalation: async (language, _questions, answered, options) => {
+    createEscalation: async (language, questions, answered, options) => {
+      if(evaluation && questions)ownerQuestions.push(...questions);
       if (!hasOwnerContact(settings)) return null;
       if (options?.clientText) { sentReply = options.clientText; await saveReply(options.clientText); return options.clientText; }
       const waiting = escalationWaitingMessage(text, settings, client.time_zone, language, now);
@@ -151,7 +153,7 @@ export async function simulateCustomerMessage(db: DatabaseClient, tenantId: stri
   if (updated.error) throw new HttpError(500, 'Could not save simulator session');
   const dialog = normalizeDialogState(state.dialog_state);
   return { ...response, reply: sentReply ?? response.reply,
-    ...(evaluation ? { trace: { stage: dialog.stage, intent: dialog.intent, request: dialog.stage === 'request', client_turns: dialog.client_turns, discovery_asked: dialog.discovery_asked, ...(response.labels ? { labels: response.labels } : {}), ...(response.request ? { requestFields: response.request } : {}) } } : {}) };
+    ...(evaluation ? { trace: { ...(ownerQuestions.length?{ownerQuestions}:{}), stage: dialog.stage, intent: dialog.intent, request: dialog.stage === 'request', client_turns: dialog.client_turns, discovery_asked: dialog.discovery_asked, ...(response.labels ? { labels: response.labels } : {}), ...(response.request ? { requestFields: response.request } : {}) } } : {}) };
 }
 
 /** Owner answers the last simulated customer question; returns exactly what the client would get. */

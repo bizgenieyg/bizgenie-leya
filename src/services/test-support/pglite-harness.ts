@@ -88,6 +88,7 @@ const MIGRATIONS_IN_APPLICATION_ORDER = [
   '20261101090000_071_owner_chat_support.sql',
   '20261206110000_080_sector_maps_followups.sql',
   '20261210090000_081_dialog_quality_samples.sql',
+  '20261227120000_083_knowledge_source_result.sql',
 ];
 
 /** PGlite has no real `auth` schema/GoTrue; stub just enough for RLS-authoring

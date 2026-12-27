@@ -54,6 +54,7 @@ async function main() {
   if (!modelKeyConfigured()) throw new Error('GEMINI_API_KEY is not configured: eval:instructions needs the real model');
   const models = (arg('model') ?? process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite').split(',').map(m => m.trim()).filter(Boolean);
   // CLAUDE.md «Платный eval»: one run by default; --runs=3 before a rollout or on the owner's request.
+  const selected = arg('scenarios')?.split(',');
   const runs = Math.max(1, Number(arg('runs') ?? 1));
   const { createTestDatabase, pgliteDatabaseClient } = await import('../services/test-support/pglite-harness.js');
   const { saveRuntimeSettings } = await import('../services/runtime-settings.service.js');
@@ -135,6 +136,7 @@ async function main() {
       for (const fact of facts) await pg.query("insert into business_facts(tenant_id,topic,text,status,created_by) values($1,$2,$3,'active','migration')", [tenantId, fact.topic, fact.text]);
       console.log(`${model} · ${t}: ${facts.length} facts`);
       for (let run = 1; run <= runs; run++) for (const scenario of tenantScenarios(file, t, spec.owner, assistantName)) {
+        if (selected && !selected.includes(scenario.id)) continue;
         const result = await runScenario(db, tenantId, scenario, run, ai, judgeAI, calibrationAI);
         all.push(result);
         console.log(`${model} · ${scenario.id} · ${run}: ${result.code.every(c => c.pass) && result.judge.every(c => c.pass) ? 'PASS' : 'FAIL'}`);

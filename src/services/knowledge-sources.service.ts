@@ -87,8 +87,8 @@ export async function processSource(db: DatabaseClient, tenantId: string, id: st
     await setStatus(db, tenantId, id, { original_text: text, ...(title ? { title: title.slice(0, 300) } : {}) });
     const existing = (await activeFacts(db, tenantId)).map(f => ({ id: f.id, topic: f.topic, text: f.text }));
     const extraction = await extractFacts(taskAI, text, existing, config.extraction_chunk_chars, title);
-    await saveExtraction(db, tenantId, id, extraction, { status: 'draft', createdBy: 'extract', embedder, duplicateThreshold: config.fact_duplicate_threshold });
-    await setStatus(db, tenantId, id, { status: 'ready', error: null });
+    const result = await saveExtraction(db, tenantId, id, extraction, { status: 'draft', createdBy: 'extract', embedder, duplicateThreshold: config.fact_duplicate_threshold });
+    await setStatus(db, tenantId, id, { status: 'ready', error: null, duplicate_count: result.duplicates + (extraction.coverage?.skipped.filter(item=>item.reason==='duplicate').length ?? 0) });
     // Task Z: after knowledge is loaded, ask the owner about what is still missing.
     try { const { syncGapQuestions, ensureInterviewJob } = await import('./owner-interview.service.js'); await syncGapQuestions(db, tenantId); await ensureInterviewJob(db, tenantId); }
     catch { console.warn('owner_interview_schedule_failed', { tenantId }); }
@@ -108,12 +108,12 @@ export async function processSource(db: DatabaseClient, tenantId: string, id: st
 
 /** Source with its draft facts ("Лея поняла так") and status for polling. */
 export async function sourceWithDrafts(db: DatabaseClient, tenantId: string, id: string) {
-  const source = await db.from('knowledge_sources').select('id,kind,title,url,status,error,created_at').eq('tenant_id', tenantId).eq('id', id).maybeSingle();
+  const source = await db.from('knowledge_sources').select('id,kind,title,url,status,error,duplicate_count,created_at').eq('tenant_id', tenantId).eq('id', id).maybeSingle();
   check(source.error, 'Knowledge source unavailable');
   if (!source.data) throw new HttpError(404, 'Source not found', { code: 'source_not_found' });
   const facts = await db.from('business_facts').select('id,topic,text,quote,status').eq('tenant_id', tenantId).eq('source_id', id).eq('status', 'draft').order('created_at', { ascending: true });
   check(facts.error, 'Draft facts unavailable');
-  const conflicts = await db.from('knowledge_audit_items').select('id,topic,before_text,suggested_text').eq('tenant_id', tenantId).eq('check_type', 'conflict').eq('status', 'open');
+  const conflicts = await db.from('knowledge_audit_items').select('id,kind,check_type,topic,before_text,suggested_text,reason,question').eq('tenant_id', tenantId).eq('source_id',id).eq('check_type', 'conflict').eq('status', 'open');
   check(conflicts.error, 'Conflicts unavailable');
   return { ...source.data, drafts: facts.data ?? [], conflicts: conflicts.data ?? [] };
 }

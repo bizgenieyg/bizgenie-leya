@@ -90,6 +90,8 @@ test('duplicates are skipped, a changed price becomes a "Было / Стало" 
     const second = await createSource(f.db, f.tenantId, { kind: 'text', text: 'Маникюр с покрытием — 150 ₪.\nПедикюр — 200 ₪.' }, { taskAI: model.ai as never, embedder: null, audit: false }); await second.done;
     const drafts = await sourceWithDrafts(f.db, f.tenantId, second.id);
     assert.deepEqual(drafts.drafts, [], 'the same manicure fact is a duplicate');
+    assert.equal(drafts.duplicate_count,1);
+    assert.equal(drafts.conflicts.length,1);
     const cards = await openAuditItems(f.db, f.tenantId);
     assert.deepEqual(cards.map(c => [c.check_type, c.before_text, c.suggested_text]), [['conflict', 'Педикюр — 180 ₪.', 'Педикюр — 200 ₪.']]);
     const active = await f.pg.query<{ text: string }>("select text from business_facts where status='active' and text like 'Педикюр%'");

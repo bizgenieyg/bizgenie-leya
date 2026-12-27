@@ -6,7 +6,10 @@ import { allowedRecipient, isGroupChatJid, ownerIdentityField, readSessionIdenti
 import { toChatId } from '../utils/whatsapp-id.js';
 import { normalizeWebhookMessage } from '../utils/webhook-message.js';
 import { loadOwnerSettings, ownerDestination, type OwnerSettings } from './owner-settings.service.js';
-import { behavior } from './runtime-settings.service.js';
+import { isWithinQuietHours } from './escalation.service.js';
+import { DEFAULT_TIME_ZONE } from '../config/time-zones.js';
+import { zonedDateTimeFormat } from '../utils/time-zone.js';
+import { behavior, ownerLanguage } from './runtime-settings.service.js';
 import { renderText } from './templates.service.js';
 import { logSystemEvent } from './logging.service.js';
 
@@ -33,10 +36,10 @@ export function ownerMode(settings: OwnerSettings, me: SessionIdentity): OwnerMo
 type Channel = { id: string; chat_id: string; topic: string; checked_at: string; owner_chat: string | null };
 type Deps = { send: (session: string, chatId: string, text: string, dedupeKey: string) => Promise<void>; now?: Date };
 
-/** The language of group names and service lines: the owner's language as set, English when there is none. */
-export function channelLanguage(settings: OwnerSettings): string {
-  const stored = settings.behavior && typeof settings.behavior === 'object' ? (settings.behavior as Record<string, unknown>).owner_language : undefined;
-  return typeof stored === 'string' && ['ru', 'he', 'en'].includes(stored) ? stored : 'en';
+export const channelLanguage = ownerLanguage;
+export function hintAllowed(settings: OwnerSettings, now: Date): boolean {
+  const hour = Number(zonedDateTimeFormat('en-GB', {hour:'2-digit', hourCycle:'h23'}, settings.time_zone ?? DEFAULT_TIME_ZONE).format(now));
+  return hour >= 9 && hour < 21 && !isWithinQuietHours(settings,now);
 }
 async function assistantName(db: DatabaseClient, tenantId: string): Promise<string> {
   const row = await db.from('assistant_profiles').select('assistant_name').eq('tenant_id', tenantId).maybeSingle();
@@ -83,7 +86,8 @@ export const welcomeTemplate = (topic: OwnerTopic) => topic === 'needs_answer' ?
  * the claim and throws, so the hourly job tries again (the queue's dedupe key keeps the message single).
  */
 export async function sendHintOnce(db: DatabaseClient, provider: WhatsAppProvider, tenantId: string, session: string,
-  settings: OwnerSettings, topic: OwnerTopic, chatId: string, deps: Pick<Deps, 'send'>): Promise<void> {
+  settings: OwnerSettings, topic: OwnerTopic, chatId: string, deps: Deps): Promise<void> {
+  if (!hintAllowed(settings, deps.now ?? new Date())) return;
   const claimed = await db.from('owner_channels').update({ hint_sent_at: new Date().toISOString() }).eq('tenant_id', tenantId).eq('chat_id', chatId).eq('status', 'active').is('hint_sent_at', null).select('id');
   if (claimed.error) throw new Error('Owner channel update failed');
   if (!claimed.data?.length) return;
@@ -114,6 +118,7 @@ export async function ensureAllOwnerChannels(db: DatabaseClient, providerFor: ()
   for (const row of owners.data ?? []) {
     const tenantId = String(row.tenant_id);
     try {
+      if (!hintAllowed(await loadOwnerSettings(db,tenantId), new Date())) continue;
       const have = await db.from('owner_channels').select('topic').eq('tenant_id', tenantId).eq('status', 'active');
       if (have.error) throw new Error('Owner channel lookup failed');
       if (OWNER_TOPICS.every(topic => (have.data ?? []).some(c => c.topic === topic))) continue;
@@ -228,15 +233,17 @@ export async function ownerChannelTopic(db: DatabaseClient, tenantId: string, ch
 
 /** Z10: a new owner language or assistant name renames the existing groups (PUT subject). */
 export async function renameOwnerChannels(db: DatabaseClient, provider: WhatsAppProvider, tenantId: string, session: string): Promise<void> {
-  if (!provider.setGroupSubject) return;
+
   const rows = await db.from('owner_channels').select('topic,chat_id').eq('tenant_id', tenantId).eq('status', 'active');
   if (rows.error) throw new Error('Owner channel lookup failed');
   if (!rows.data?.length) return;
   const settings = await loadOwnerSettings(db, tenantId), name = await assistantName(db, tenantId);
   for (const row of rows.data) {
     if (!(OWNER_TOPICS as readonly string[]).includes(String(row.topic))) continue;
-    try { await provider.setGroupSubject(session, String(row.chat_id), await channelName(db, tenantId, settings, row.topic as OwnerTopic, name)); }
+    try { await provider.setGroupSubject?.(session, String(row.chat_id), await channelName(db, tenantId, settings, row.topic as OwnerTopic, name)); }
     catch { console.warn('owner_channel_rename_failed'); }
+    try { await provider.setGroupDescription?.(session, String(row.chat_id), renderText(settings,welcomeTemplate(row.topic as OwnerTopic),ownerLanguage(settings))); }
+    catch { console.warn('owner_channel_description_failed'); }
   }
 }
 

@@ -167,7 +167,7 @@ tenants:
         labels_forbid: {turn1: [ASK_OWNER]}
         labels_expect: {turn2: [ASK_OWNER]}
       - id: Z23-1-ambiguous-he
-        turns: ["מה עם עיצוב?","אני מתכוון לעיצוב לוגו, אתם עושים את זה?"]
+        turns: ["אפשר להכין לי אחד כזה?","אני מתכוון לעיצוב לוגו, אתם עושים את זה?"]
         checks: ["сначала один вопрос с вариантами клиенту, затем вопрос владельцу на русском только о дизайне логотипа"]
         labels_forbid: {turn1: [ASK_OWNER]}
         labels_expect: {turn2: [ASK_OWNER]}

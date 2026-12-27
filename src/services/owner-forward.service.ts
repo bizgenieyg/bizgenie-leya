@@ -1,15 +1,17 @@
 import type { DatabaseClient } from '../db/supabase.js';
-import type { AIProvider } from '../providers/ai/ai-provider.interface.js';
+import {modelUnavailable, type AIProvider } from '../providers/ai/ai-provider.interface.js';
 import type { OwnerSettings } from './owner-settings.service.js';
 import type { EmbeddingProvider } from '../providers/embedding/embedding-provider.interface.js';
 import { behavior } from './runtime-settings.service.js';
 import { renderText } from './templates.service.js';
 import { loadContext } from './context.service.js';
-import { addOwnerFact } from './business-facts.service.js';
+import { activeFacts, saveExtraction } from './business-facts.service.js';
 import { clientText, isDeferredAnswer } from '../utils/assistant-text.js';
 import { ASSISTANT_NAME_DEFAULT, OWNER_FORWARD_FOLLOW_UP, OWNER_FORWARD_NO_FOLLOW_UP, OWNER_FORWARD_PROMPT, OWNER_REPLY_CLASSIFIER_PROMPT } from '../config/instructions.js';
-import { zonedDateTimeFormat } from '../utils/time-zone.js';
-import { DEFAULT_TIME_ZONE } from '../config/time-zones.js';
+import { createTaskAIProvider } from '../providers/ai/index.js';
+import { meterAI } from './metered-providers.js';
+import { reserveKnowledgeIndex } from './knowledge-index-rate-limit.js';
+import { extractFacts } from './fact-extraction.service.js';
 
 const LANGUAGE_NAMES: Record<string, string> = { he: 'иврит', ru: 'русский', en: 'английский' };
 const fill = (template: string, values: Record<string, string>) => template.replace(/\{([a-z_]+)\}/g, (all, key: string) => values[key] ?? all);
@@ -28,41 +30,58 @@ export async function classifyOwnerReply(question: string, answer: string, ai: A
   } catch { console.warn('owner_reply_classification_failed'); return 'ANSWER'; }
 }
 
-/**
- * Z12 (as chef-bot nataliaReplyFormatter): «Уточнила у {владелец} насчёт {тема}:\n\n«{ответ дословно}»\n\n{реплика}».
- * The owner's words are never rewritten; the model writes only the line before them and (with polish_owner_answer)
- * the short follow-up. Without a model — «{owner} пишет: «…»».
- */
-export async function composeOwnerForward(db: DatabaseClient, tenantId: string, input: { question: string; answer: string; language: string }, settings: OwnerSettings, ai?: AIProvider | null): Promise<string> {
+export class TranslationFailed extends Error {}
+
+// Require each non-numeric line to use the requested script, including numbered batch replies.
+export function inLanguage(text:string, language:string) {
+  return text.split('\n').every(line=>{
+    if (!/\p{L}/u.test(line)) return true;
+    if (language==='he') return /[א-ת]/.test(line) && !/[а-яё]/i.test(line);
+    if (language==='ru') return /[а-яё]/i.test(line) && !/[א-ת]/.test(line);
+    return language==='en' && /^[^а-яёא-ת]*$/i.test(line) && /[a-z]/i.test(line);
+  });
+}
+
+export async function composeOwnerForward(db: DatabaseClient, tenantId: string, input: { question: string; answer: string; language: string }, settings: OwnerSettings, ai?: AIProvider | null, backup?: AIProvider | null): Promise<string> {
   const answer = clientText(input.answer).trim();
   let context: Awaited<ReturnType<typeof loadContext>> | null = null;
   try { context = await loadContext(db, tenantId); } catch { console.warn('owner_forward_context_unavailable'); }
   const ownerName = context?.business?.owner_name?.trim() || '';
   const fallback = () => renderText(settings, 'client.owner_forward_fallback', input.language, { owner_name: ownerName || '—', answer });
-  if (!ai || !context) return fallback();
+  const same = inLanguage(answer,input.language);
+  const digits = (s:string)=>s.match(/\d+/g)?.join('|') ?? '';
   const followUp = behavior(settings).polish_owner_answer;
-  try {
-    const prompt = fill(OWNER_FORWARD_PROMPT, { assistant_name: context.assistant?.assistant_name?.trim() || ASSISTANT_NAME_DEFAULT, business_name: context.business?.business_name ?? '',
+  for (const provider of [ai,backup]) try {
+    if (!provider) continue;
+    const prompt = fill(OWNER_FORWARD_PROMPT, { assistant_name: context?.assistant?.assistant_name?.trim() || ASSISTANT_NAME_DEFAULT, business_name: context?.business?.business_name ?? '',
       owner_name: ownerName, language: LANGUAGE_NAMES[input.language] ?? input.language, follow_up_rule: followUp ? OWNER_FORWARD_FOLLOW_UP : OWNER_FORWARD_NO_FOLLOW_UP });
-    const result = await ai.generateReply({ systemPrompt: prompt, userMessage: JSON.stringify({ client_question: input.question.slice(0, 1000), owner_answer: answer.slice(0, 2000) }), generation: { maxOutputTokens: 1024 } });
-    const parsed = JSON.parse(result.text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')) as { intro?: unknown; follow_up?: unknown };
+    const result = await provider.generateReply({ systemPrompt: prompt, userMessage: JSON.stringify({ client_question: input.question.slice(0, 1000), owner_answer: answer }), generation: { maxOutputTokens: 4096 } });
+    const parsed = JSON.parse(result.text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')) as { translation?: unknown; intro?: unknown; follow_up?: unknown };
     const intro = typeof parsed.intro === 'string' ? clientText(parsed.intro).replace(/[:：]\s*$/, '').trim() : '';
-    if (!intro) return fallback();
+    const body = same ? answer : typeof parsed.translation==='string' ? clientText(parsed.translation).trim() : '';
+    if (!intro || !inLanguage(intro,input.language) || !body || !inLanguage(body,input.language) || digits(body)!==digits(answer)) continue;
     const tail = followUp && typeof parsed.follow_up === 'string' ? clientText(parsed.follow_up).trim() : '';
-    return [`${intro}:`, `«${answer}»`, ...(tail ? [tail] : [])].join('\n\n');
-  } catch { console.warn('owner_forward_compose_failed'); return fallback(); }
+    return [`${intro}:`, `«${body}»`, ...(tail && inLanguage(tail,input.language) ? [tail] : [])].join('\n\n');
+  } catch { console.warn('owner_forward_compose_failed'); }
+  if (same) return fallback();
+  throw new TranslationFailed();
 }
 
-/** Z12 (as chef-bot learned-answers.md): the owner's answer becomes an active fact at once, its source names the owner, the date and the question. */
-export async function learnOwnerAnswer(db: DatabaseClient, tenantId: string, settings: OwnerSettings, input: { question: string; answer: string }, embedder: EmbeddingProvider | null = null, now = new Date()): Promise<void> {
-  const answer = clientText(input.answer).trim(), question = input.question.trim();
-  if (!answer) return;
+export async function learnOwnerAnswer(db: DatabaseClient, tenantId: string, settings: OwnerSettings, input: { question: string; answer: string }, embedder: EmbeddingProvider | null = null, model:AIProvider|null=createTaskAIProvider()): Promise<boolean> {
+  const answer=clientText(input.answer).trim(), config=behavior(settings);
+  if (!answer || !model || modelUnavailable(model)) return false;
   try {
-    const context = await loadContext(db, tenantId);
-    const owner = context.business?.owner_name?.trim() || '—', language = behavior(settings).owner_language;
-    const date = zonedDateTimeFormat('ru', { day: '2-digit', month: '2-digit', year: 'numeric' }, settings.time_zone ?? DEFAULT_TIME_ZONE).format(now);
-    const fact = renderText(settings, 'owner.learned_fact', language, { owner_name: owner, question: question.slice(0, 200), answer: answer.slice(0, 280) }).slice(0, 500);
-    const title = renderText(settings, 'owner.learned_title', language, { owner_name: owner, date, question: question.slice(0, 200) });
-    await addOwnerFact(db, tenantId, 'other', fact, embedder, { kind: 'owner_answer', title });
-  } catch { console.warn('owner_answer_learning_failed', { tenantId }); }
+    const quota=await reserveKnowledgeIndex(tenantId,config.knowledge_indexing_hourly_limit,config.knowledge_indexing_daily_limit);
+    if (!quota.allowed) return false;
+    const ai=meterAI(db,tenantId,model,{purpose:'knowledge_extraction',billable_message:false})!;
+    const extraction=await extractFacts(ai,answer,await activeFacts(db,tenantId),config.extraction_chunk_chars,input.question,true);
+    if (!extraction.facts.length && !extraction.conflicts.length) return false;
+    // Never persist the conversation, even as the source title or evidence.
+    for(const fact of extraction.facts) fact.quote=fact.text;
+    for(const conflict of extraction.conflicts) conflict.quote=conflict.new_text;
+    const source=await db.from('knowledge_sources').insert({tenant_id:tenantId,kind:'owner_answer',status:'ready'}).select('id').single();
+    if(source.error || !source.data) return false;
+    const result=await saveExtraction(db,tenantId,String(source.data.id),extraction,{status:'active',createdBy:'owner',embedder,duplicateThreshold:config.fact_duplicate_threshold});
+    return result.saved>0;
+  } catch { console.warn('owner_answer_learning_failed', { tenantId }); return false; }
 }

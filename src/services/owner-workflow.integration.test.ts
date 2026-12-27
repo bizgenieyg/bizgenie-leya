@@ -106,13 +106,13 @@ test('owner reply: short GOWS ID, delivery before closure, quoted confirmation o
   await handleOwnerMessage(h.db, h.provider, h.tenant, 'session', owner, 'Да, можно', e.owner_message_ids[0]!, h.settings); await settleAllOutboundQueues();
   e = await h.escalation(e.id); assert.equal(e.status, 'delivered'); assert.ok(e.client_message_id);
   assert.equal((await h.pg.query<{count:number}>("select count(*)::int as count from scheduled_jobs where job_type='escalation_timeout' and status='cancelled'")).rows[0]!.count, 1);
-  // Z12: the owner's words verbatim to the client (no model here — «{owner} пишет»), no «Запомнить?»; the answer is a fact.
+  // Z12: the owner's words verbatim to the client (no model here — «{owner} пишет»), no «Запомнить?»; without extraction no fact is saved.
   const toClient = h.sent.filter(m => m.chatId === customer).at(-1)!;
   assert.equal(toClient.replyTo, undefined); assert.match(toClient.text, /«Да, можно»/);
   assert.equal(h.sent.at(-1)!.chatId, customer, 'nothing more to the owner');
-  assert.equal(e.learning_state, 'saved');
+  assert.equal(e.learning_state, 'declined');
   const facts = await h.facts();
-  assert.equal(facts.length, 1); assert.match(facts[0]!.text, /Можно завтра\?[\s\S]*Да, можно/); assert.match(String(facts[0]!.title), /вопрос клиента: Можно завтра\?/);
+  assert.equal(facts.length, 0, 'no model: never persist the question or a raw answer');
   // Z12 history: the waiting text and the forwarded answer are in the dialog.
   const stored = (await h.pg.query<{ body: string }>('select body from messages where conversation_id=$1 and from_me order by created_at', [h.conversationId])).rows.map(r => r.body);
   assert.equal(stored.length, 2); assert.match(stored[1]!, /«Да, можно»/);
@@ -375,16 +375,7 @@ test('owner timezone changes quiet hours and client time converts across calenda
   assert.equal(clientTimeZoneCommand('Часовой пояс invented/Place'), null);
 });
 
-test('owner answer translation preserves original for learning and falls back safely', async () => {
-  const { translateOwnerAnswer } = await import('./ai-fallback.service.js');
-  let calls = 0;
-  const ai = { async generateReply(input: { systemPrompt: string; userMessage: string }) { calls++; assert.equal(JSON.parse(input.userMessage).ownerAnswer, 'Доставка завтра'); return { text: 'Delivery is tomorrow.' }; } };
-  assert.equal(await translateOwnerAnswer('en', 'Доставка завтра', ai), 'Delivery is tomorrow.');
-  assert.equal(await translateOwnerAnswer('ru', 'Доставка завтра', ai), 'Доставка завтра'); assert.equal(calls, 1);
-  assert.equal(await translateOwnerAnswer('en', 'Доставка завтра', null), 'Доставка завтра');
-});
-
-test('owner translation is opt-in: disabled makes zero model calls', async () => {
+test('translation shares the forwarding call regardless of the legacy toggle', async () => {
   for (const enabled of [false, true]) {
     const h = await pgHarness();
     const settings = { ...h.settings, translate_owner_answer: enabled, behavior: { polish_owner_answer: false } };
@@ -392,13 +383,12 @@ test('owner translation is opt-in: disabled makes zero model calls', async () =>
     await createEscalation(h.db, h.provider, input, settings); await settleAllOutboundQueues();
     const e = await h.escalation((await h.pg.query<{ id: string }>('select id from escalations limit 1')).rows[0]!.id);
     let calls = 0;
-    // Z12: the reply classifier and the forward line are their own calls; only the translation is counted here.
+    // Z12: the reply classifier and the forward line are their own calls; only the formatter is counted here.
     await handleOwnerMessage(h.db, h.provider, h.tenant, 'session', owner, 'Yes, available', e.owner_message_ids[0]!, settings, { async generateReply(input: { systemPrompt: string }) {
       if (input.systemPrompt.includes('ANSWER или DEFER')) return { text: 'ANSWER' };
-      if (input.systemPrompt.includes('Уточнила у <имя')) return { text: '{"intro":"Уточнила насчёт завтра","follow_up":""}' };
-      calls++; return { text: 'Да, доступно' }; } }); await settleAllOutboundQueues();
-    assert.equal(calls, enabled ? 1 : 0);
-    assert.match(h.sent.filter(m => m.chatId === customer).at(-1)!.text, enabled ? /Да, доступно/ : /Yes, available/);
+      calls++; return { text: '{"intro":"Уточнила насчёт завтра","translation":"Да, доступно","follow_up":""}' }; } }); await settleAllOutboundQueues();
+    assert.equal(calls, 1);
+    assert.match(h.sent.filter(m => m.chatId === customer).at(-1)!.text, /Да, доступно/);
   }
 });
 
@@ -507,7 +497,7 @@ test('Z12: the owner answer goes verbatim after «Уточнила у … нас
   assert.equal(down.delivered.status, 'delivered'); assert.match(down.text, /пишет:\n\n«да»$/);
 });
 
-test('Z12: a postponement is not forwarded and the question stays open; a client who left gets nothing, the answer is a fact', async () => {
+test('Z12: a postponement is not forwarded and the question stays open; a client who left gets nothing, without extraction no fact is saved', async () => {
   const later = await ownerAnswerRun({}, 'Можно в субботу?', 'гляну вечером', forwarding('x', 'y', true));
   assert.equal(later.delivered.status, 'pending');
   assert.equal(later.h.sent.filter(m => m.chatId === customer).length, 1, 'only the waiting text');
@@ -520,7 +510,7 @@ test('Z12: a postponement is not forwarded and the question stays open; a client
   assert.equal((await h.escalation(e.id)).status, 'client_left');
   assert.equal(h.sent.filter(m => m.chatId === customer).length, 1, 'not forwarded');
   assert.match(h.sent.at(-1)!.text, /Клиент уже попрощался/);
-  assert.match((await h.facts())[0]!.text, /Да, доставляем по городу/);
+  assert.equal((await h.facts()).length,0);
 });
 
 test('Z12: simulator returns exactly the text real delivery sends for the same input', async () => {
@@ -821,7 +811,7 @@ test('Z10: one number for business and personal — a group without participants
   await h.pg.query("update notification_settings set owner_phone='972500000009', owner_chat_id=$2 where tenant_id=$1", [h.tenant, businessId]);
   await escalate(h);
   assert.equal(h.groups.length, 1); assert.deepEqual(h.groups[0]!.participants, []);
-  assert.equal(h.groups[0]!.name, 'Leya · Needs answer', 'no owner language set → English');
+  assert.equal(h.groups[0]!.name, 'Leya · Нужен ответ', 'global default');
   assert.ok(!h.sent.some(m => m.chatId === businessId), 'never a message to oneself');
   assert.ok(h.sent.some(m => m.chatId === h.groups[0]!.id));
   const created = (await h.pg.query<{ details: { path: string } }>("select details from system_logs where tenant_id=$1 and event='owner_channel_created'", [h.tenant])).rows;
@@ -889,7 +879,7 @@ test('Z10: a new owner language or assistant name renames the existing groups', 
   const h = await pgHarness({ withGroups: false });
   await h.pg.query("insert into assistant_profiles(tenant_id,assistant_name) values($1,'Мира') on conflict (tenant_id) do update set assistant_name='Мира'", [h.tenant]);
   await escalate(h);
-  assert.equal(h.groups[0]!.name, 'Мира · Needs answer');
+  assert.equal(h.groups[0]!.name, 'Мира · Нужен ответ');
   const { saveRuntimeSettings } = await import('./runtime-settings.service.js');
   const { renameOwnerChannels } = await import('./owner-channels.service.js');
   await h.pg.query("select public.ensure_tenant_usage_limits($1)", [h.tenant]).catch(() => undefined);
@@ -960,7 +950,7 @@ test('Z10 review: the creation queue holds when the first creation fails — the
 });
 
 // ---------------------------------------------------------------- Z11
-test('Z12: an owner answer by quote reaches the client and becomes a fact at once — no «Запомнить на будущее?»', async () => {
+test('Z12: an owner answer by quote reaches the client without automatic raw storage — no «Запомнить на будущее?»', async () => {
   const h = await pgHarness();
   await escalate(h, 'Можно с ребёнком?');
   const notice = h.sent.find(m => m.chatId === needsAnswer)!;
@@ -968,7 +958,7 @@ test('Z12: an owner answer by quote reaches the client and becomes a fact at onc
   assert.ok(h.sent.some(m => m.chatId === customer && /«Да, можно»/.test(m.text)), 'the client got the answer verbatim');
   assert.equal(h.sent.filter(m => /Запомнить на будущее/.test(m.text)).length, 0);
   const facts = await h.facts();
-  assert.equal(facts.length, 1); assert.match(facts[0]!.text, /Можно с ребёнком\?/); assert.match(facts[0]!.text, /Да, можно/);
+  assert.equal(facts.length, 0, 'no model: never persist the question or a raw answer');
 });
 
 test('Z11: interview — the first day only in the cabinet; then one message a day with all of the day\'s questions; a number picks the question', async () => {
@@ -1374,4 +1364,59 @@ test('Z23 retention: old quality samples are deleted even for a tenant without a
   const job = (await g.pg.query<{ id: string }>("insert into scheduled_jobs(job_type,payload,scheduled_at,status) values('retention_sweep','{}','2026-10-28T00:00:00Z','sending') returning id")).rows[0]!;
   await runEventJob(g.db, { id: job.id, tenant_id: null, job_type: 'retention_sweep', payload: {}, scheduled_at: '2026-10-28T00:00:00Z', status: 'sending' });
   assert.deepEqual((await g.pg.query<{ report_date: string }>("select report_date::text from dialog_quality_samples where tenant_id=$1", [g.tenant])).rows.map(r => r.report_date), ['2026-10-27']);
+});
+
+test('Z23.1 translations preserve price and time and fail closed',async()=>{
+  const {composeOwnerForward,TranslationFailed}=await import('./owner-forward.service.js');
+  const h=await pgHarness();
+  const down={async generateReply(){throw new Error('down');}};
+  for(const [answer,language,translation] of [['מחיר 199 ₪ בשעה 15:30','ru','Цена 199 ₪ в 15:30'],['Цена 199 ₪ в 15:30','he','מחיר 199 ₪ בשעה 15:30'],['Price 199 ₪ at 15:30','ru','Цена 199 ₪ в 15:30']] as const){
+    const input={answer,language,question:'?'};
+    const model=(translation:string)=>({async generateReply(){return {text:JSON.stringify({intro:language==='ru'?'Ответ':'תשובה',translation})}}});
+    const result=await composeOwnerForward(h.db,h.tenant,input,h.settings,down,model(translation));
+    assert.ok(result.includes('«'+translation+'»'));
+    await assert.rejects(composeOwnerForward(h.db,h.tenant,input,h.settings,model(translation.replace('199','249')),model(answer)),TranslationFailed);
+  }
+  const failed=await ownerAnswerRun({},'Можно завтра?','Yes',down);
+  assert.equal(failed.delivered.status,'pending');
+  assert.match(failed.h.sent.at(-1)!.text,/Не удалось перевести/);
+  assert.equal(failed.h.sent.filter(m=>m.chatId===customer).length,1);
+});
+
+test('Z23.1 owner learning only saves standalone facts, conflicts need review',async()=>{
+  const h=await pgHarness();
+  const {learnOwnerAnswer}=await import('./owner-forward.service.js');
+  const learn=(answer:string,result:object)=>learnOwnerAnswer(h.db,h.tenant,h.settings,{question:'Илья 0521234567 спрашивает о доставке',answer},null,{async generateReply(){return {text:JSON.stringify(result)}}});
+  assert.equal(await learn('Для Ильи скидка',{facts:[]}),false);
+  const text='Доставка стоит 50 ₪';
+  assert.equal(await learn(text,{facts:[{topic:'services_prices',text,quote:text}]}),true);
+  const row=(await h.pg.query<{id:string;topic:string;text:string}>('select * from business_facts')).rows[0]!;
+  assert.equal(row.text,text);assert.equal(row.topic,'services_prices');
+  const next='Доставка стоит 60 ₪';
+  assert.equal(await learn(next,{conflicts:[{fact_id:row.id,new_text:next,quote:next}]}),false);
+  assert.equal((await h.facts()).length,1);
+  assert.equal((await h.pg.query("select * from knowledge_audit_items where check_type='conflict'")).rows.length,1);
+});
+
+test('Z23.1 owner language and daytime hints respect local quiet hours',async()=>{
+ const {hintAllowed,channelLanguage}=await import('./owner-channels.service.js');
+ const h=await pgHarness();
+ const settings={...h.settings,mode:'mute_all',time_zone:'Asia/Jerusalem',behavior:{cabinet_language:'ru'},quiet_hours_start:'12:00',quiet_hours_end:'14:00'};
+ assert.equal(channelLanguage(settings),'ru');
+ assert.equal(channelLanguage({...settings,behavior:{cabinet_language:'he'}}),'he');
+ assert.equal(channelLanguage({...settings,behavior:{cabinet_language:'he',owner_language:'en'}}),'en');
+ assert.deepEqual([8,11,21].map(hour=>hintAllowed(settings,new Date(Date.UTC(2026,11,24,hour)))),[true,false,false]);
+});
+
+test('Z23.1 unknown and closed quotes notify the same group',async()=>{
+ const h=await pgHarness();
+ const id=await seedEscalation(h);
+ await h.pg.query("update escalations set status='delivered',answer='готово',client_message_id='msg',owner_message_ids=array['closed'] where id=$1",[id]);
+ for(const quote of ['missing','closed']){
+   await handleOwnerMessage(h.db,h.provider,h.tenant,'session',owner,'Да',quote,h.settings,null,randomUUID(),needsAnswer);
+   await settleAllOutboundQueues();
+   assert.equal(h.sent.at(-1)?.chatId,needsAnswer);
+   assert.match(h.sent.at(-1)!.text,/Клиенту ничего не отправлено/);
+ }
+ assert.equal(h.sent.length,2);
 });

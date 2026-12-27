@@ -182,7 +182,7 @@ Existing HMAC verification continues to use the exact raw bytes captured by
 the Express JSON parser, including Cyrillic and Hebrew payloads.
 
 Deploy in `/var/www/bizgenie-leya`:
-`git pull && npm run build && pm2 restart leia-api --update-env`.
+`git pull && npm run build && pm2 restart leya-api --update-env`.
 
 During environment migration the backend accepts `LEYA_API_URL` as the preferred
 public base URL and `LEYA_ADMIN_API_KEY` as the preferred admin secret. Deprecated
@@ -291,7 +291,7 @@ message text. Regression fixtures use a redacted GOWS-shaped payload, not
 production contact/message contents. Tests also exercise the complete worker
 with a NULL tenant phone and a deterministic FAQ answer.
 
-After deploying (`git pull && npm run build && pm2 restart leia-api --update-env`),
+After deploying (`git pull && npm run build && pm2 restart leya-api --update-env`),
 send an exact existing FAQ question from another WhatsApp number: it should
 receive the stored answer with no replace exception. A missing-text event should
 produce `webhook_message_skipped`; an unknown question without an owner phone
@@ -299,7 +299,7 @@ should produce `webhook_escalation_skipped`. No SQL migration is required.
 
 Worker failure diagnostics keep the immediate WAHA HTTP 200 acknowledgement:
 processing failures do not request retries. Look for `webhook worker failed:`
-in `pm2 logs leia-api --err`. Each error includes `level: error`, `tenantId`,
+in `pm2 logs leya-api --err`. Each error includes `level: error`, `tenantId`,
 `eventId` (the WAHA envelope ULID), `event`, `errorType`, and all captured stack
 frames with file/line locations. If WAHA omits a valid envelope id, a generated
 UUID is labelled `eventIdSource: generated`. Message ids/bodies and error-message
@@ -481,3 +481,11 @@ Original uploaded binaries are intentionally not retained. After extraction the 
 Operator runtime defaults are 10 files, 10 MB per file, 50 MB per tenant, 200 PDF pages, 500,000 characters, 5 search results, similarity `0.72`, 1,500 characters per chunk and 225 characters of overlap. The threshold is an initial assumption: tune it from real labelled question→relevant-fragment pairs, measuring recall below the threshold and false matches above it before changing the operator setting. Indexing and query embedding usage is recorded with purposes `knowledge_embedding_index` and `knowledge_embedding_query`; neither consumes the monthly customer-message limit. Indexing has separate hourly/daily safeguards.
 
 Indexing uses the synchronous `batchEmbedContents` endpoint in batches of up to 100 fragments. The asynchronous Gemini Batch API can halve embedding price but needs queued jobs, polling and retry persistence; it is deferred to keep the first ingestion stage reliable and reviewable.
+
+## Выкат
+
+1. На сервере обновить main (`git pull --ff-only`), выполнить `npm ci`. Сверить `supabase migration list --linked`. Оператор применяет согласованные миграции до запуска новой версии. Для результата загрузок нужна 083.
+2. Выполнить `npm run build && pm2 restart leya-api --update-env`. В `/health` проверить поле commit. Кабинет обновить после API.
+3. Сверить активные факты с `evals/instructions/bizgenie-facts.md`, отдельно согласовать изменения. Не перезаписывать факты владельца автоматически.
+4. Опубликовать изменённые инструкции по [руководству](docs/instructions-publish.md). Для BizGenie использовать `npm run instructions:publish -- --tenant=ef795be3-717a-4582-9100-9a02fb7fb4d7 --file=evals/instructions/bizgenie.md`. Для каждого изменённого шаблона использовать `--template=<ключ> --file=evals/instructions/templates/<ключ>.md` вместо параметров бизнеса.
+5. В чистом checkout запустить `npm run release:check` с доступом к origin, связанному Supabase CLI и переменным API. Для другого адреса сервера задать RELEASE_API_URL. Команда только читает данные. Сверить расхождения, включая миграции, отсутствующие в журнале. Успех — «совпадает», код 0.

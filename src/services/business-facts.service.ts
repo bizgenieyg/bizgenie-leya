@@ -57,7 +57,7 @@ export async function saveExtraction(db: DatabaseClient, tenantId: string, sourc
     accepted.push({ ...fact, vector });
   });
   if (accepted.length) {
-    const inserted = await db.from('business_facts').insert(accepted.map(f => ({ tenant_id: tenantId, topic: f.topic, text: f.text, quote: f.quote, source_id: sourceId,
+    const inserted = await db.from('business_facts').insert(accepted.map(f => ({ tenant_id: tenantId, topic: f.topic, text: f.text, quote: options.createdBy === 'owner' ? null : f.quote, source_id: sourceId,
       status: options.status, created_by: options.createdBy, ...(f.vector ? { embedding: JSON.stringify(f.vector), embedding_model: options.embedder!.model } : {}) })));
     check(inserted.error, 'Business facts save failed');
   }
@@ -65,7 +65,7 @@ export async function saveExtraction(db: DatabaseClient, tenantId: string, sourc
   for (const conflict of extraction.conflicts) {
     const fact = existing.find(f => f.id === conflict.fact_id);
     if (!fact || sameText(fact.text, conflict.new_text)) continue;
-    const card = await db.from('knowledge_audit_items').insert({ tenant_id: tenantId, kind: 'audit', check_type: 'conflict', topic: fact.topic, fact_id: fact.id,
+    const card = await db.from('knowledge_audit_items').insert({ tenant_id: tenantId, kind: 'audit', source_id: sourceId, check_type: 'conflict', topic: fact.topic, fact_id: fact.id,
       fact_fingerprint: normalizeSpaces(fact.text), before_text: fact.text, suggested_text: conflict.new_text, reason: conflict.quote.slice(0, 300) });
     check(card.error, 'Conflict card save failed');
     conflicts++;
