@@ -32,14 +32,50 @@ export async function classifyOwnerReply(question: string, answer: string, ai: A
 
 export class TranslationFailed extends Error {}
 
-// Require each non-numeric line to use the requested script, including numbered batch replies.
+const contact = /(?:https?:\/\/|www\.)[^\s<>]+|[\w.+-]+@[\w.-]+\.\w+/gi;
+const script = {ru:/[а-яё]/i,he:/[א-ת]/,en:/[a-z]/i};
+function hasScript(text:string,language:string){
+  return script[language as keyof typeof script]?.test(text) ?? false;
+}
+
+// A product name, address or contact line does not set the language of the surrounding reply.
+// Check numbered answers separately so one translated item cannot mask a foreign sibling.
 export function inLanguage(text:string, language:string) {
-  return text.split('\n').every(line=>{
-    if (!/\p{L}/u.test(line)) return true;
-    if (language==='he') return /[א-ת]/.test(line) && !/[а-яё]/i.test(line);
-    if (language==='ru') return /[а-яё]/i.test(line) && !/[א-ת]/.test(line);
-    return language==='en' && /^[^а-яёא-ת]*$/i.test(line) && /[a-z]/i.test(line);
+  return text.replace(contact,'').split(/\n(?=\s*\d+\)\s)/).every(item=>{
+    const prose=item.replace(/^\s*\d+\)\s*/,'').trim();
+    if (!/\p{L}/u.test(prose)) return true;
+    const first=prose.split('\n').find(line=>script.he.test(line)||script.ru.test(line));
+    if (first) {
+      const primary=first.match(/[א-תа-яё]/i)?.[0] ?? '';
+      return hasScript(primary,language);
+    }
+    if(language==='en') return script.en.test(prose);
+    // Latin product codes and abbreviations are not evidence of English prose.
+    return prose.split('\n').every(line=>{
+      const words=line.trim().split(/\s+/);
+      const product=words.some(w=>/\d|[a-z][A-Z]/.test(w)) ||
+        (words.length>1 && words.every(w=>/^[A-Z]/.test(w)));
+      return words.every(w=>/^[\d.+()-]+$|^[A-Z]{2,6}$/.test(w) ||
+        (product && /^(?:[A-Z][\w-]*|[a-z]+[A-Z][\w-]*)$/.test(w)));
+    });
   });
+}
+
+function numbers(text:string):string[]{
+  return text.replace(contact,'').replace(/\b(\d{1,2}):([0-5]\d)(?:\s*([ap])\.?m\.?)?/gi,
+    (_,h:string,m:string,period?:string)=>' '+(period?Number(h)%12+(period.toLowerCase()==='p'?12:0):Number(h))+':'+m+' ')
+    .match(/\d+:\d+|\d+(?:[.,]\d+)?/g) ?? [];
+}
+
+// Numeric values in the original must survive. A word in the source may become a digit.
+function preservesValues(answer:string,body:string) {
+  const values=numbers(body);
+  return numbers(answer).every(value=>{
+    const index=values.indexOf(value);
+    if(index<0)return false;
+    values.splice(index,1);
+    return true;
+  }) && (answer.match(contact)??[]).every(address=>body.includes(address));
 }
 
 export async function composeOwnerForward(db: DatabaseClient, tenantId: string, input: { question: string; answer: string; language: string }, settings: OwnerSettings, ai?: AIProvider | null, backup?: AIProvider | null): Promise<string> {
@@ -47,9 +83,8 @@ export async function composeOwnerForward(db: DatabaseClient, tenantId: string, 
   let context: Awaited<ReturnType<typeof loadContext>> | null = null;
   try { context = await loadContext(db, tenantId); } catch { console.warn('owner_forward_context_unavailable'); }
   const ownerName = context?.business?.owner_name?.trim() || '';
-  const fallback = () => renderText(settings, 'client.owner_forward_fallback', input.language, { owner_name: ownerName || '—', answer });
+  const fallback = (body:string) => renderText(settings, 'client.owner_forward_fallback', input.language, { owner_name: ownerName || '—', answer:body });
   const same = inLanguage(answer,input.language);
-  const digits = (s:string)=>s.match(/\d+/g)?.join('|') ?? '';
   const followUp = behavior(settings).polish_owner_answer;
   for (const provider of [ai,backup]) try {
     if (!provider) continue;
@@ -59,11 +94,12 @@ export async function composeOwnerForward(db: DatabaseClient, tenantId: string, 
     const parsed = JSON.parse(result.text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')) as { translation?: unknown; intro?: unknown; follow_up?: unknown };
     const intro = typeof parsed.intro === 'string' ? clientText(parsed.intro).replace(/[:：]\s*$/, '').trim() : '';
     const body = same ? answer : typeof parsed.translation==='string' ? clientText(parsed.translation).trim() : '';
-    if (!intro || !inLanguage(intro,input.language) || !body || !inLanguage(body,input.language) || digits(body)!==digits(answer)) continue;
+    if (!body || (!same && (!hasScript(body.replace(contact,''),input.language) || !inLanguage(body,input.language) || !preservesValues(answer,body)))) continue;
+    if (!hasScript(intro,input.language) || !inLanguage(intro,input.language)) return fallback(body);
     const tail = followUp && typeof parsed.follow_up === 'string' ? clientText(parsed.follow_up).trim() : '';
-    return [`${intro}:`, `«${body}»`, ...(tail && inLanguage(tail,input.language) ? [tail] : [])].join('\n\n');
+    return [`${intro}:`, `«${body}»`, ...(tail && hasScript(tail,input.language) && inLanguage(tail,input.language) ? [tail] : [])].join('\n\n');
   } catch { console.warn('owner_forward_compose_failed'); }
-  if (same) return fallback();
+  if (same) return fallback(answer);
   throw new TranslationFailed();
 }
 

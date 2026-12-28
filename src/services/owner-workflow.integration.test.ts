@@ -1421,3 +1421,39 @@ test('Z23.1 unknown and closed quotes notify the same group',async()=>{
  }
  assert.equal(h.sent.length,2);
 });
+
+test('Z23.1 review: links, names, email and addresses survive even without a formatter',async()=>{
+  const {composeOwnerForward}=await import('./owner-forward.service.js');
+  const h=await pgHarness();
+  try {
+    for(const answer of ['https://example.org/portfolio/','Да, вот портфолио:\nhttps://example.org/work?id=15','Пишите на\ninfo@example.org','iPhone 15 Pro','Samsung Galaxy S24','Apple Watch','Приезжайте завтра:\nרחוב הרצל 15, תל אביב','Наш адрес: רחוב הרצל 15']){
+      const result=await composeOwnerForward(h.db,h.tenant,{answer,question:'?',language:'ru'},h.settings,null);
+      assert.ok(result.includes('«'+answer+'»'),answer);
+    }
+  } finally {await h.pg.close();}
+});
+
+test('Z23.1 review: preserve valid translations independently of the intro and clock notation',async()=>{
+  const {composeOwnerForward,TranslationFailed}=await import('./owner-forward.service.js');
+  const h=await pgHarness();
+  try {
+    const forward=(answer:string,language:string,translation:string,intro:string)=>{
+      const ai={async generateReply(){return {text:JSON.stringify({translation,intro})}}};
+      return composeOwnerForward(h.db,h.tenant,{answer,language,question:'?'},h.settings,ai);
+    };
+    for(const [answer,language,translation,intro] of [
+      ['Завтра в пять','he','מחר ב-5','בדקתי עם Юрий לגבי המפגש'],
+      ['Завтра в 15:30 за 199 ₪','en','Tomorrow at 3:30 PM for 199 ₪','Ответ'],
+      ['Портфолио:\nhttps://example.org/work','he','תיק עבודות:\nhttps://example.org/work',''],
+      ['Завтра в 00:15','en','Tomorrow at 12:15 AM','I checked'],
+    ] as const){
+      const result=await forward(answer,language,translation,intro);
+      assert.ok(result.includes('«'+translation+'»'));
+      assert.ok(!result.includes('Ответ:'));
+    }
+    await assert.rejects(forward('Да, вот ссылка: https://example.org/work','he','כן, הנה: https://example.org/other','תשובה'),TranslationFailed);
+    await assert.rejects(forward('Цена 199 ₪','en','Price 299 ₪','I checked'),TranslationFailed);
+    await assert.rejects(forward('Завтра в 15:30','en','Tomorrow at 3:30 AM','I checked'),TranslationFailed);
+    await assert.rejects(forward('Да, завтра','he','Да, завтра','תשובה'),TranslationFailed);
+  } finally {await h.pg.close();}
+});
