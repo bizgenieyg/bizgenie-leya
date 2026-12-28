@@ -32,7 +32,12 @@ export async function classifyOwnerReply(question: string, answer: string, ai: A
 
 export class TranslationFailed extends Error {}
 
-const contact = /(?:https?:\/\/|www\.)[^\s<>]+|[\w.+-]+@[\w.-]+\.\w+/gi;
+// Match complete contact tokens, including unschemed domains. Sentence punctuation
+// is not part of the destination, but punctuation inside a path or query is.
+const contact = /(?:https?:\/\/|www\.)[^\s<>«»]+|[\w.+-]+@[\w.-]+\.\w+|@[\w.]+|\b(?:[a-z0-9-]+\.)+[a-z]{2,63}\b(?:[/?#][^\s<>«»]*)?/gi;
+function contacts(text:string):string[]{
+  return (text.match(contact) ?? []).map(value=>value.replace(/[.,!?:;…'")\]}]+$/u,''));
+}
 const script = {ru:/[а-яё]/i,he:/[א-ת]/,en:/[a-z]/i};
 function hasScript(text:string,language:string){
   return script[language as keyof typeof script]?.test(text) ?? false;
@@ -50,6 +55,10 @@ export function inLanguage(text:string, language:string) {
       return hasScript(primary,language);
     }
     if(language==='en') return script.en.test(prose);
+    // Standalone Latin names are common in payment and meeting instructions.
+    // Keep explicit English answers on the translation path.
+    if (/^(?:yes|no|thank you)[.!]?$/i.test(prose)) return false;
+    if (/^[a-z]+$/i.test(prose)) return true;
     // Latin product codes and abbreviations are not evidence of English prose.
     return prose.split('\n').every(line=>{
       const words=line.trim().split(/\s+/);
@@ -61,21 +70,30 @@ export function inLanguage(text:string, language:string) {
   });
 }
 
+const clock = /\b(?:(\d{1,2}):([0-5]\d)(?:\s*([ap])\.?m\.?)?|(1[0-2]|0?[1-9])\s*([ap])\.?m\b\.?)/gi;
 function numbers(text:string):string[]{
-  return text.replace(contact,'').replace(/\b(\d{1,2}):([0-5]\d)(?:\s*([ap])\.?m\.?)?/gi,
-    (_,h:string,m:string,period?:string)=>' '+(period?Number(h)%12+(period.toLowerCase()==='p'?12:0):Number(h))+':'+m+' ')
-    .match(/\d+:\d+|\d+(?:[.,]\d+)?/g) ?? [];
+  const normalized=text.replace(contact,'')
+    .replace(clock,(_,hour,minute,period,shortHour,shortPeriod)=>{
+      const h=Number(hour??shortHour), marker=(period??shortPeriod)?.toLowerCase();
+      return ' '+(marker?h%12+(marker==='p'?12:0):h)+':'+(minute??'00')+' ';
+    })
+    .replace(/\b\d{1,3}(?:[, \u00a0\u202f]\d{3})+\b/g,group=>group.replace(/\D/g,''));
+  return normalized.match(/\d+:\d+|\d+(?:[.,]\d+)?/g) ?? [];
 }
 
 // Numeric values in the original must survive. A word in the source may become a digit.
 function preservesValues(answer:string,body:string) {
-  const values=numbers(body);
-  return numbers(answer).every(value=>{
+  const values=numbers(body), destinations=contacts(body);
+  const original=numbers(answer);
+  // Do not allow a second price to be invented alongside the original.
+  if (/[₪$€£]/.test(answer) && original.length && values.length>original.length &&
+      (body.match(/[₪$€£]/g)?.length ?? 0) > (answer.match(/[₪$€£]/g)?.length ?? 0)) return false;
+  return original.every(value=>{
     const index=values.indexOf(value);
     if(index<0)return false;
     values.splice(index,1);
     return true;
-  }) && (answer.match(contact)??[]).every(address=>body.includes(address));
+  }) && contacts(answer).every(address=>destinations.includes(address));
 }
 
 export async function composeOwnerForward(db: DatabaseClient, tenantId: string, input: { question: string; answer: string; language: string }, settings: OwnerSettings, ai?: AIProvider | null, backup?: AIProvider | null): Promise<string> {
@@ -94,7 +112,14 @@ export async function composeOwnerForward(db: DatabaseClient, tenantId: string, 
     const parsed = JSON.parse(result.text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')) as { translation?: unknown; intro?: unknown; follow_up?: unknown };
     const intro = typeof parsed.intro === 'string' ? clientText(parsed.intro).replace(/[:：]\s*$/, '').trim() : '';
     const body = same ? answer : typeof parsed.translation==='string' ? clientText(parsed.translation).trim() : '';
-    if (!body || (!same && (!hasScript(body.replace(contact,''),input.language) || !inLanguage(body,input.language) || !preservesValues(answer,body)))) continue;
+    if (!body) continue;
+    if (!same) {
+      const prose=body.replace(contact,'');
+      // An amount alone can be a complete translation (e.g. “1,200 ₪”).
+      const amountOnly=/^[\s\d,.₪$€£]+$/.test(prose) && /\d/.test(prose) &&
+        /^(?:(?:цена|стоимость|price|מחיר)\s*:?\s*)?[\s\d,.₪$€£]+$/iu.test(answer);
+      if ((!amountOnly && !hasScript(prose,input.language)) || !inLanguage(body,input.language) || !preservesValues(answer,body)) continue;
+    }
     if (!hasScript(intro,input.language) || !inLanguage(intro,input.language)) return fallback(body);
     const tail = followUp && typeof parsed.follow_up === 'string' ? clientText(parsed.follow_up).trim() : '';
     return [`${intro}:`, `«${body}»`, ...(tail && hasScript(tail,input.language) && inLanguage(tail,input.language) ? [tail] : [])].join('\n\n');

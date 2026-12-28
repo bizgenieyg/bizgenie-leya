@@ -1457,3 +1457,31 @@ test('Z23.1 review: preserve valid translations independently of the intro and c
     await assert.rejects(forward('Да, завтра','he','Да, завтра','תשובה'),TranslationFailed);
   } finally {await h.pg.close();}
 });
+
+test('Z23.1 repeat review: contacts, product names, punctuation, times and grouped amounts',async t=>{
+  const {composeOwnerForward,TranslationFailed}=await import('./owner-forward.service.js');
+  const h=await pgHarness();
+  t.after(()=>h.pg.close());
+  const send=(answer:string,translation?:string,language='en')=>composeOwnerForward(h.db,h.tenant,
+    {question:'?',answer,language},h.settings,translation===undefined?null:{
+      async generateReply(){return {text:JSON.stringify({intro:'I checked',translation})};}
+    });
+  for(const answer of ['instagram.com/olga_nails','wa.me/972521234567','@olga_nails','Zoom','Bit']){
+    await t.test(answer,async()=>{
+      for(const lang of ['ru','he'])assert.ok((await send(answer,undefined,lang)).includes('«'+answer+'»'));
+    });
+  }
+  for(const [answer,translation] of [
+    ['Да, вот ссылка: https://x.co.il/a, посмотрите','Have a look: https://x.co.il/a'],
+    ['Вот ссылка: https://x.co.il/a.','Link: https://x.co.il/a'],
+    ['Пишите @olga_nails, пожалуйста','Please message @olga_nails.'],
+    ['в 10:00','10 AM'],['в 22:00','10 PM'],['Цена 1000 ₪','Price 1,000 ₪'],
+    ['Стоимость 1 200 ₪','1,200 ₪'],['Оплата 1 200 ₪','Payment 1,200 ₪'],
+    ['Стоимость 1,200 ₪','Price 1200 ₪'],
+  ] as const)await t.test(answer,async()=>assert.ok((await send(answer,translation)).includes('«'+translation+'»')));
+  for(const [answer,translation] of [
+    ['Цена 199 ₪','199 ₪ instead of 299 ₪'],['Не оплачивайте 1000 ₪','1,000 ₪'],
+    ['в 10:00','10 PM'],['Стоимость 1000 ₪','Price 1,100 ₪'],['Пишите @olga_nails','Message @olga_nails2'],
+    ['Вот ссылка: https://x.co.il/a, посмотрите','See https://x.co.il/another'],
+  ] as const)await t.test('reject '+translation,()=>assert.rejects(send(answer,translation),TranslationFailed));
+});
